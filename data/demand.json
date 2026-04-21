@@ -1,0 +1,54 @@
+{
+    "baz_talepler": [
+        {
+            "kaynak": "Mersin",
+            "hedef": "Gaziantep",
+            "miktar": 3000,
+            "kritik": false
+        },
+        {
+            "kaynak": "Mersin",
+            "hedef": "Kayseri",
+            "miktar": 2500,
+            "kritik": false
+        },
+        {
+            "kaynak": "Mersin",
+            "hedef": "Konya",
+            "miktar": 2000,
+            "kritik": false
+        },
+        {
+            "kaynak": "İskenderun",
+            "hedef": "Gaziantep",
+            "miktar": 1500,
+            "kritik": false
+        },
+        {
+            "kaynak": "İskenderun",
+            "hedef": "Kayseri",
+            "miktar": 1000,
+            "kritik": true
+        },
+        {
+            "kaynak": "İskenderun",
+            "hedef": "Konya",
+            "miktar": 800,
+            "kritik": false
+        }
+    ],
+    "mevsim_katsayilari": {
+        "1": 0.80,
+        "2": 0.82,
+        "3": 0.95,
+        "4": 1.00,
+        "5": 1.05,
+        "6": 1.10,
+        "7": 1.15,
+        "8": 1.10,
+        "9": 1.20,
+        "10": 1.15,
+        "11": 0.95,
+        "12": 0.85
+    }
+}

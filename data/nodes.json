@@ -1,0 +1,44 @@
+[
+    {
+        "id": "Mersin",
+        "ad": "Mersin",
+        "tip": "Kaynak",
+        "depo_kapasitesi": 50000
+    },
+    {
+        "id": "İskenderun",
+        "ad": "İskenderun",
+        "tip": "Kaynak",
+        "depo_kapasitesi": 30000
+    },
+    {
+        "id": "Adana",
+        "ad": "Adana",
+        "tip": "Geçiş",
+        "depo_kapasitesi": 20000
+    },
+    {
+        "id": "Kahramanmaraş",
+        "ad": "Kahramanmaraş",
+        "tip": "Geçiş",
+        "depo_kapasitesi": 8000
+    },
+    {
+        "id": "Gaziantep",
+        "ad": "Gaziantep",
+        "tip": "Hedef",
+        "depo_kapasitesi": 25000
+    },
+    {
+        "id": "Kayseri",
+        "ad": "Kayseri",
+        "tip": "Hedef",
+        "depo_kapasitesi": 20000
+    },
+    {
+        "id": "Konya",
+        "ad": "Konya",
+        "tip": "Hedef",
+        "depo_kapasitesi": 18000
+    }
+]

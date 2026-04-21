@@ -1,0 +1,24 @@
+[
+    {
+        "id": "SOK-1",
+        "gun": 120,
+        "sure_gun": 15,
+        "sok_tipi": "yapisal",
+        "hedef_tipi": "dugum",
+        "hedef_id": [
+            "Kahramanmaraş"
+        ],
+        "etki": "kapanma"
+    },
+    {
+        "id": "SOK-2",
+        "gun": 280,
+        "sure_gun": 15,
+        "sok_tipi": "yapisal",
+        "hedef_tipi": "dugum",
+        "hedef_id": [
+            "Kahramanmaraş"
+        ],
+        "etki": "kapanma"
+    }
+]

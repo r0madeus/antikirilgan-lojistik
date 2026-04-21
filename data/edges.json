@@ -1,0 +1,145 @@
+[
+    {
+        "id": "E01",
+        "kaynak": "Mersin",
+        "hedef": "Adana",
+        "mod": "KARAYOLU",
+        "kapasite_ton": 8000,
+        "sure_saat": 1.5,
+        "temel_risk": 0.05,
+        "esnek": true,
+        "maliyet": 100
+    },
+    {
+        "id": "E02",
+        "kaynak": "Mersin",
+        "hedef": "Adana",
+        "mod": "DEMIRYOLU",
+        "kapasite_ton": 12000,
+        "sure_saat": 2.0,
+        "temel_risk": 0.03,
+        "esnek": false,
+        "maliyet": 40
+    },
+    {
+        "id": "E03",
+        "kaynak": "Mersin",
+        "hedef": "İskenderun",
+        "mod": "DENIZYOLU",
+        "kapasite_ton": 25000,
+        "sure_saat": 5.0,
+        "temel_risk": 0.08,
+        "esnek": false,
+        "maliyet": 20
+    },
+    {
+        "id": "E04",
+        "kaynak": "Adana",
+        "hedef": "Gaziantep",
+        "mod": "KARAYOLU",
+        "kapasite_ton": 6000,
+        "sure_saat": 2.5,
+        "temel_risk": 0.07,
+        "esnek": true,
+        "maliyet": 100
+    },
+    {
+        "id": "E05",
+        "kaynak": "Adana",
+        "hedef": "Kahramanmaraş",
+        "mod": "KARAYOLU",
+        "kapasite_ton": 4000,
+        "sure_saat": 2.0,
+        "temel_risk": 0.10,
+        "esnek": true,
+        "maliyet": 100
+    },
+    {
+        "id": "E06",
+        "kaynak": "Adana",
+        "hedef": "Kayseri",
+        "mod": "DEMIRYOLU",
+        "kapasite_ton": 10000,
+        "sure_saat": 4.5,
+        "temel_risk": 0.04,
+        "esnek": false,
+        "maliyet": 40
+    },
+    {
+        "id": "E07",
+        "kaynak": "Gaziantep",
+        "hedef": "Kahramanmaraş",
+        "mod": "KARAYOLU",
+        "kapasite_ton": 4000,
+        "sure_saat": 1.5,
+        "temel_risk": 0.12,
+        "esnek": true,
+        "maliyet": 100
+    },
+    {
+        "id": "E08",
+        "kaynak": "Kahramanmaraş",
+        "hedef": "Kayseri",
+        "mod": "KARAYOLU",
+        "kapasite_ton": 3500,
+        "sure_saat": 3.0,
+        "temel_risk": 0.15,
+        "esnek": true,
+        "maliyet": 100
+    },
+    {
+        "id": "E09",
+        "kaynak": "Kayseri",
+        "hedef": "Konya",
+        "mod": "KARAYOLU",
+        "kapasite_ton": 5000,
+        "sure_saat": 2.5,
+        "temel_risk": 0.06,
+        "esnek": true,
+        "maliyet": 100
+    },
+    {
+        "id": "E10",
+        "kaynak": "Kayseri",
+        "hedef": "Konya",
+        "mod": "DEMIRYOLU",
+        "kapasite_ton": 9000,
+        "sure_saat": 3.0,
+        "temel_risk": 0.04,
+        "esnek": false,
+        "maliyet": 40
+    },
+    {
+        "id": "E11",
+        "kaynak": "Konya",
+        "hedef": "Adana",
+        "mod": "DEMIRYOLU",
+        "kapasite_ton": 9000,
+        "sure_saat": 5.0,
+        "temel_risk": 0.05,
+        "esnek": false,
+        "maliyet": 40
+    },
+    {
+        "id": "E12",
+        "kaynak": "İskenderun",
+        "hedef": "Gaziantep",
+        "mod": "KARAYOLU",
+        "kapasite_ton": 5000,
+        "sure_saat": 2.0,
+        "temel_risk": 0.08,
+        "esnek": true,
+        "maliyet": 100
+    },
+    {
+        "id": "E13",
+        "kaynak": "Adana",
+        "hedef": "Gaziantep",
+        "mod": "HAVAYOLU",
+        "kapasite_ton": 500,
+        "sure_saat": 0.5,
+        "temel_risk": 0.02,
+        "esnek": false,
+        "maliyet": 500
+    }
+]
