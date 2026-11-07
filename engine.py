@@ -47,6 +47,13 @@ ROUTING_LEARNING = SimConfig(
 CAPACITY_ONLY = SimConfig(
     name="CAPACITY_ONLY", capacity_growth=True, mobilization=True
 )
+# FULL without risk learning: isolates what learning adds on top of capacity.
+ROUTING_CAPACITY = SimConfig(
+    name="ROUTING_CAPACITY",
+    smart_routing=True,
+    capacity_growth=True,
+    mobilization=True,
+)
 FULL = SimConfig(
     name="FULL",
     smart_routing=True,

@@ -31,6 +31,7 @@ from engine import (
     CAPACITY_ONLY,
     FULL,
     ROUTING,
+    ROUTING_CAPACITY,
     ROUTING_LEARNING,
     generate_demand,
     generate_shocks,
@@ -38,7 +39,9 @@ from engine import (
 )
 
 
-CONFIGS = [BASELINE, ROUTING, ROUTING_LEARNING, CAPACITY_ONLY, FULL]
+CONFIGS = [
+    BASELINE, ROUTING, ROUTING_LEARNING, CAPACITY_ONLY, ROUTING_CAPACITY, FULL,
+]
 
 # (reference, candidate) pairs compared per seed.  Positive relative reduction
 # means the candidate had less backlog than the reference.
@@ -49,6 +52,8 @@ PAIRS = [
     (BASELINE, FULL),
     (ROUTING, ROUTING_LEARNING),
     (CAPACITY_ONLY, FULL),
+    (CAPACITY_ONLY, ROUTING_CAPACITY),
+    (ROUTING_CAPACITY, FULL),
 ]
 
 # Worker-local cache for the immutable input files.  Each spawned worker
