@@ -1,12 +1,46 @@
+import argparse
 import json
 import math
 import random
-import networkx as nx
 import sqlite3
+from dataclasses import dataclass
+
+import networkx as nx
+
+
+@dataclass(frozen=True)
+class SimConfig:
+    """Feature flags for one simulated network."""
+
+    name: str
+    smart_routing: bool = False
+    risk_learning: bool = False
+    capacity_growth: bool = False
+    mobilization: bool = False
+
+
+# Preset configurations used to separate the effects of each feature.
+BASELINE = SimConfig(name="BASELINE")
+ROUTING = SimConfig(name="ROUTING", smart_routing=True)
+ROUTING_LEARNING = SimConfig(
+    name="ROUTING_LEARNING", smart_routing=True, risk_learning=True
+)
+CAPACITY_ONLY = SimConfig(
+    name="CAPACITY_ONLY", capacity_growth=True, mobilization=True
+)
+FULL = SimConfig(
+    name="FULL",
+    smart_routing=True,
+    risk_learning=True,
+    capacity_growth=True,
+    mobilization=True,
+)
+
 
 class ExtremeChaosEngine:
-    def __init__(self):
+    def __init__(self, rng):
         # Şehir bazlı risk matrisi (0.0 - 1.0)
+        self.rng = rng
         self.risk_profilleri = {
             "Mersin":        {"kar": 0.0, "sel": 0.8, "yangın": 0.9, "deprem": 0.2},
             "İskenderun":    {"kar": 0.01, "sel": 0.7, "yangın": 0.6, "deprem": 0.6},
@@ -17,7 +51,7 @@ class ExtremeChaosEngine:
             "Konya":         {"kar": 0.8, "sel": 0.1, "yangın": 0.1, "deprem": 0.1}
         }
 
-    def bugun_ne_oldu(self, gun, aktif_hatlar, aktif_dugumler):
+    def bugun_ne_oldu(self, gun, aktif_dugumler):
         yeni_soklar = []
         ay = ((gun - 1) % 365) // 30 + 1
         mevsim = "KIŞ" if ay in [12, 1, 2] else "YAZ" if ay in [6, 7, 8] else "BAHAR"
@@ -27,16 +61,16 @@ class ExtremeChaosEngine:
             profil = self.risk_profilleri.get(sehir, {"kar": 0.1, "sel": 0.1, "yangın": 0.1, "deprem": 0.1})
             
             # KIŞ: Kar ve Don (Maraş/Kayseri/Konya ağırlıklı)
-            if mevsim == "KIŞ" and random.random() < (profil["kar"] * 0.02):
-                yeni_soklar.append(self._sok_ureteci(gun, "KAR", sehir, random.randint(3, 7), "kapasite_yari_yariya"))
+            if mevsim == "KIŞ" and self.rng.random() < (profil["kar"] * 0.02):
+                yeni_soklar.append(self._sok_ureteci(gun, "KAR", sehir, self.rng.randint(3, 7), "kapasite_yari_yariya"))
             
             # YAZ: Yangın ve Aşırı Isı (Mersin/Adana ağırlıklı)
-            if mevsim == "YAZ" and random.random() < (profil["yangın"] * 0.015):
-                yeni_soklar.append(self._sok_ureteci(gun, "YANGIN", sehir, random.randint(2, 5), "kapasite_yari_yariya"))
+            if mevsim == "YAZ" and self.rng.random() < (profil["yangın"] * 0.015):
+                yeni_soklar.append(self._sok_ureteci(gun, "YANGIN", sehir, self.rng.randint(2, 5), "kapasite_yari_yariya"))
 
             # BAHAR: Sel ve Su Taşkını (Mersin/İskenderun/Adana ağırlıklı)
-            if mevsim == "BAHAR" and random.random() < (profil["sel"] * 0.02):
-                yeni_soklar.append(self._sok_ureteci(gun, "SEL", sehir, random.randint(1, 4), "kapanma"))
+            if mevsim == "BAHAR" and self.rng.random() < (profil["sel"] * 0.02):
+                yeni_soklar.append(self._sok_ureteci(gun, "SEL", sehir, self.rng.randint(1, 4), "kapanma"))
 
         # 2. SİSMİK ŞOKLAR (Maraş 2 Yıl Döngüsü)
         # Maraş için her 730 günde bir risk %90'a çıkar
@@ -45,11 +79,11 @@ class ExtremeChaosEngine:
             base_deprem_riski = 0.0005 # Genel düşük ihtimal
             
             if sehir == "Kahramanmaraş" and (gun % 730 == 0):
-                if random.random() < 0.9: # Periyodik büyük deprem
-                    yeni_soklar.append(self._sok_ureteci(gun, "DEPREM-MAJOR", sehir, random.randint(30, 60), "kapanma"))
+                if self.rng.random() < 0.9: # Periyodik büyük deprem
+                    yeni_soklar.append(self._sok_ureteci(gun, "DEPREM-MAJOR", sehir, self.rng.randint(30, 60), "kapanma"))
             
-            elif random.random() < (base_deprem_riski * profil.get("deprem", 0.1)):
-                yeni_soklar.append(self._sok_ureteci(gun, "DEPREM-MINOR", sehir, random.randint(10, 20), "kapanma"))
+            elif self.rng.random() < (base_deprem_riski * profil.get("deprem", 0.1)):
+                yeni_soklar.append(self._sok_ureteci(gun, "DEPREM-MINOR", sehir, self.rng.randint(10, 20), "kapanma"))
 
         return yeni_soklar
 
@@ -67,10 +101,48 @@ class ExtremeChaosEngine:
             "etki": etki
         }
 
+
+def generate_shocks(seed, days, nodes):
+    """Pre-generate all shocks for a seed, independent of any network state.
+
+    ``nodes`` may be an iterable of node ids or node dictionaries (as loaded
+    from data/nodes.json).
+    """
+    rng = random.Random(seed)
+    chaos_engine = ExtremeChaosEngine(rng)
+    city_ids = [node["id"] if isinstance(node, dict) else node for node in nodes]
+    return {
+        day: chaos_engine.bugun_ne_oldu(day, city_ids)
+        for day in range(1, days + 1)
+    }
+
+
+def generate_demand(seed, days, demand_model):
+    """Pre-generate all demand entries for a seed using a separate RNG stream."""
+    rng = random.Random(seed + 1)
+    daily_demand = {}
+    for day in range(1, days + 1):
+        month = ((day - 1) % 365) // 30 + 1
+        season_factor = demand_model["mevsim_katsayilari"].get(str(month), 1.0)
+        entries = []
+        for base in demand_model["baz_talepler"]:
+            # Talep gürültüsü
+            noise = rng.uniform(0.95, 1.10)  # +/- %5 ile %10 arası organik nabız
+            amount = int(base["miktar"] * season_factor * noise)
+            entries.append({
+                "kaynak": base["kaynak"],
+                "hedef": base["hedef"],
+                "miktar": amount,
+                "alpha": 2.0 if base.get("kritik") else 1.0,
+            })
+        daily_demand[day] = entries
+    return daily_demand
+
+
 class LogisticsNetwork:
-    def __init__(self, is_antifragile=True):
+    def __init__(self, config):
         self.graph = nx.MultiDiGraph()
-        self.is_antifragile = is_antifragile
+        self.config = config
         self.aktif_soklar = []
         self._build_network()
         self.t_max = 10.0
@@ -93,7 +165,7 @@ class LogisticsNetwork:
                                 guncel_risk=e['temel_risk'], mod=e['mod'], gamma=1.5 if e['mod']=='DEMIRYOLU' else 0.8)
 
     def gunluk_kapasiteleri_sifirla(self, S_global=0.1):
-        seferberlik = 1.5 if (self.is_antifragile and S_global > 0.7) else 1.0
+        seferberlik = 1.5 if (self.config.mobilization and S_global > 0.7) else 1.0
 
         for u, v, key, data in self.graph.edges(keys=True, data=True):
             daralma = 0
@@ -107,13 +179,15 @@ class LogisticsNetwork:
             data['mevcut_kapasite'] = gunluk_aloke_edilen
             data['gunluk_baslangic'] = gunluk_aloke_edilen
 
-    def rotalama_agirliklarini_hesapla(self, S_global, alpha_paket, prev_mode=None):
+        return seferberlik > 1.0
+
+    def rotalama_agirliklarini_hesapla(self, S_global, alpha_paket):
         for u, v, key, data in self.graph.edges(keys=True, data=True):
             if data['mevcut_kapasite'] <= 1:
                 data['weight'] = 999999
                 continue
                 
-            if self.is_antifragile:
+            if self.config.smart_routing:
                 k_S = 4.0 - (3.0 * S_global)
                 beta, w_t, w_c = 0.5 + S_global, 0.4 + (0.5 * S_global), 0.6 - (0.5 * S_global)
                 
@@ -126,19 +200,24 @@ class LogisticsNetwork:
                 
                 trafik_cezasi = data['gamma'] * (U_i / (1 - U_i + self.epsilon))
                 
-                P_aktarma = 2.0 if prev_mode and prev_mode != data['mod'] else 0
-                
+                # The old cross-shipment transfer penalty (P_aktarma) has been
+                # removed entirely: mode is a property of a route, not of the
+                # previous shipment's first edge.
                 SLA = alpha_paket * ((w_t * (data['sure_saat'] / self.t_max)) + (w_c * (data['maliyet'] / self.c_max)))
                 Risk = beta * math.pow(data['guncel_risk'], k_S)
-                data['weight'] = SLA + Risk + trafik_cezasi + P_aktarma
+                data['weight'] = SLA + Risk + trafik_cezasi
             else:
                 data['weight'] = data['sure_saat'] + (data['maliyet'] * 0.1)
 
     def talebi_islet(self, kaynak, hedef, miktar, S_global, alpha_paket):
+        """Ship demand using current edge weights only.
+
+        There is no cross-shipment mode-transfer penalty: each route is
+        evaluated independently from the current network state.
+        """
         kalan = miktar
-        prev_mode = None
         while kalan > 0:
-            self.rotalama_agirliklarini_hesapla(S_global, alpha_paket, prev_mode)
+            self.rotalama_agirliklarini_hesapla(S_global, alpha_paket)
             try:
                 rota = nx.shortest_path(self.graph, source=kaynak, target=hedef, weight='weight')
                 detay = []
@@ -153,13 +232,14 @@ class LogisticsNetwork:
                 gonderim = min(kalan, 2500, darbogaz) 
                 for u, v, k in detay: self.graph[u][v][k]['mevcut_kapasite'] -= gonderim
                 kalan -= gonderim
-                prev_mode = self.graph[detay[0][0]][detay[0][1]][detay[0][2]]['mod']
-            except:
+            except (nx.NetworkXNoPath, nx.NodeNotFound):
                 break
         return kalan # kuyruk döner
 
     def haftalik_ogrenme(self, aktif_gun):
-        if not self.is_antifragile: return
+        # Risk learning is independent of the routing flag. It only affects
+        # behaviour when smart_routing also uses guncel_risk in the weights.
+        if not self.config.risk_learning: return
         if aktif_gun % 7 != 0: return
 
         soktaki_kenar_idleri = set()
@@ -184,7 +264,7 @@ class LogisticsNetwork:
             data['guncel_risk'] = round((lam * R_gozlem) + ((1 - lam) * eski_risk), 4)
 
     def antikirilgan_evrim(self):
-        if not self.is_antifragile: return
+        if not self.config.capacity_growth: return
         
         for u, v, key, data in self.graph.edges(keys=True, data=True):
             if data['kapasite_ton'] <= 0: continue
@@ -199,6 +279,87 @@ class LogisticsNetwork:
             elif doluluk < 0.40:
                 if data['kapasite_ton'] > data['baz_kapasite']:
                     data['kapasite_ton'] = int(data['kapasite_ton'] * 0.995)
+
+
+def run_simulation(config, shocks, demand, days=7300, on_day=None):
+    """Run one network over pre-generated inputs.
+
+    ``shocks`` and ``demand`` are day-indexed mappings produced once per seed,
+    so every config sees exactly the same inputs. The optional ``on_day``
+    callback is invoked as ``on_day(day, record, shocks_for_day)`` after each
+    simulated day; ``record`` contains backlog, stress, total_capacity,
+    mobilized and evolution.
+    """
+    nw = LogisticsNetwork(config)
+    pending_backlog = {}
+    S_global = 0.1
+
+    backlog_series = []
+    stress_series = []
+    capacity_series = []
+    mobilized_series = []
+    evolution_series = []
+
+    for gun in range(1, days + 1):
+        nw.aktif_soklar = [s for s in nw.aktif_soklar if s.get('bitis_gunu', 0) > gun]
+        for shock in shocks.get(gun, []):
+            shock_copy = shock.copy()
+            shock_copy['bitis_gunu'] = gun + shock_copy['sure_gun']
+            nw.aktif_soklar.append(shock_copy)
+
+        # This uses the stress level from the end of the previous day.
+        mobilized = nw.gunluk_kapasiteleri_sifirla(S_global)
+
+        daily_backlog = 0
+        for demand_entry in demand.get(gun, []):
+            source, target = demand_entry['kaynak'], demand_entry['hedef']
+            previous_backlog = pending_backlog.get((source, target), 0)
+            actual_amount = demand_entry['miktar'] + previous_backlog
+            remaining = nw.talebi_islet(
+                source, target, actual_amount, S_global, demand_entry['alpha']
+            )
+            pending_backlog[(source, target)] = remaining
+            daily_backlog += remaining
+
+        S_global = (0.7 * S_global) + (0.3 * min(daily_backlog / 50000.0, 1.0))
+
+        nw.antikirilgan_evrim()
+        nw.haftalik_ogrenme(gun)
+
+        total_capacity = sum(
+            data['kapasite_ton']
+            for _, _, _, data in nw.graph.edges(keys=True, data=True)
+        )
+        evolution = {
+            data['id']: data['kapasite_ton']
+            for _, _, _, data in nw.graph.edges(keys=True, data=True)
+            if data['kapasite_ton'] > data['baz_kapasite']
+        }
+
+        record = {
+            "backlog": daily_backlog,
+            "stress": round(S_global, 4),
+            "total_capacity": total_capacity,
+            "mobilized": mobilized,
+            "evolution": evolution,
+        }
+        backlog_series.append(record["backlog"])
+        stress_series.append(record["stress"])
+        capacity_series.append(record["total_capacity"])
+        mobilized_series.append(record["mobilized"])
+        evolution_series.append(record["evolution"])
+
+        if on_day is not None:
+            on_day(gun, record, shocks.get(gun, []))
+
+    return {
+        "backlog": backlog_series,
+        "stress": stress_series,
+        "total_capacity": capacity_series,
+        "mobilized": mobilized_series,
+        "evolution": evolution_series,
+    }
+
 
 def veritabani_hazirla():
     conn = sqlite3.connect('lojistik_merkez.db')
@@ -244,85 +405,59 @@ def gunluk_kayit(conn, gun, f_data, a_data, soklar, evrim_raporu, a_kapasite):
 
 # --- 20 YILLIK SİMÜLASYON MOTORU (GÖLGE İKİZ TESTİ) ---
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="20-year shadow-twin logistics simulation"
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--days", type=int, default=7300)
+    args = parser.parse_args()
+
     print("[ SİMÜLASYON BAŞLATILIYOR: 20 YIL, GÖLGE İKİZ PROTOKOLÜ ]")
-    
-    nw_fragile = LogisticsNetwork(is_antifragile=False)
-    nw_antifragile = LogisticsNetwork(is_antifragile=True)
-    chaos_engine = ExtremeChaosEngine()
-    
+    print(f"Seed: {args.seed} | Days: {args.days}")
+
+    with open('data/nodes.json', 'r', encoding='utf-8') as f:
+        nodes = json.load(f)
+    with open('data/demand.json', 'r', encoding='utf-8') as f:
+        demand_model = json.load(f)
+
+    node_ids = [node['id'] for node in nodes]
+    shocks = generate_shocks(args.seed, args.days, node_ids)
+    demand = generate_demand(args.seed, args.days, demand_model)
+
     conn = veritabani_hazirla()
-    
-    with open('data/demand.json', 'r', encoding='utf-8') as f: demand_model = json.load(f)
-    
-    kuyruk_fragile_toplam = 0
-    kuyruk_anti_toplam = 0
-    
-    backlog_fragile = {}
-    backlog_anti = {}
-    
-    S_anti, S_fragile = 0.1, 0.1
 
-    for gun in range(1, 7301):
-        edges_data_f = [(u, v, d) for u, v, k, d in nw_fragile.graph.edges(keys=True, data=True)]
-        bugunku_soklar = chaos_engine.bugun_ne_oldu(gun, edges_data_f, nw_fragile.graph.nodes())
-        
-        for nw in [nw_fragile, nw_antifragile]:
-            nw.aktif_soklar = [s for s in nw.aktif_soklar if s.get('bitis_gunu', 0) > gun]
-            for sok in bugunku_soklar:
-                s_kopya = sok.copy()
-                s_kopya['bitis_gunu'] = gun + s_kopya['sure_gun']
-                nw.aktif_soklar.append(s_kopya)
-                
-            nw.gunluk_kapasiteleri_sifirla(S_anti if nw.is_antifragile else S_fragile)
+    baseline = run_simulation(BASELINE, shocks, demand, days=args.days)
 
-        gunluk_talepler = []
-        ay = ((gun - 1) % 365) // 30 + 1
-        mevsim_kat = demand_model['mevsim_katsayilari'].get(str(ay), 1.0)
-        
-        for baz in demand_model['baz_talepler']:
-            # Talep gürültüsü
-            gurultu = random.uniform(0.95, 1.10) # +/- %5 ile %10 arası organik nabız
-            miktar = int(baz['miktar'] * mevsim_kat * gurultu)
-            gunluk_talepler.append({"kaynak": baz['kaynak'], "hedef": baz['hedef'], "miktar": miktar, "alpha": 2.0 if baz.get('kritik') else 1.0})
-
-        gunluk_kuyruk_f = 0
-        gunluk_kuyruk_a = 0
-        
-        for t in gunluk_talepler:
-            k, h = t['kaynak'], t['hedef']
-            alpha = t['alpha']
-            
-            gecmis_f = backlog_fragile.get((k, h), 0)
-            gercek_miktar_f = t['miktar'] + gecmis_f
-            kalan_f = nw_fragile.talebi_islet(k, h, gercek_miktar_f, S_fragile, alpha)
-            backlog_fragile[(k, h)] = kalan_f
-            gunluk_kuyruk_f += kalan_f
-            
-            gecmis_a = backlog_anti.get((k, h), 0)
-            gercek_miktar_a = t['miktar'] + gecmis_a
-            kalan_a = nw_antifragile.talebi_islet(k, h, gercek_miktar_a, S_anti, alpha)
-            backlog_anti[(k, h)] = kalan_a
-            gunluk_kuyruk_a += kalan_a
-            
-        kuyruk_fragile_toplam += gunluk_kuyruk_f
-        kuyruk_anti_toplam += gunluk_kuyruk_a
-        
-        S_fragile = (0.7 * S_fragile) + (0.3 * min(gunluk_kuyruk_f / 50000.0, 1.0))
-        S_anti = (0.7 * S_anti) + (0.3 * min(gunluk_kuyruk_a / 50000.0, 1.0))
-
-        nw_antifragile.antikirilgan_evrim()
-        nw_antifragile.haftalik_ogrenme(gun) 
-
-        f_data = {"kuyruk": gunluk_kuyruk_f, "stres": round(S_fragile, 4)}
-        a_data = {"kuyruk": gunluk_kuyruk_a, "stres": round(S_anti, 4)}
-        evrim_raporu = {d['id']: d['kapasite_ton'] for _,_,_, d in nw_antifragile.graph.edges(keys=True, data=True) if d['kapasite_ton'] > d['baz_kapasite']}
-        toplam_kapasite_a = sum(d['kapasite_ton'] for _, _, _, d in nw_antifragile.graph.edges(keys=True, data=True))
-        
-        gunluk_kayit(conn, gun, f_data, a_data, bugunku_soklar, evrim_raporu, toplam_kapasite_a)
+    def on_day(gun, full_record, bugunku_soklar):
+        f_data = {
+            "kuyruk": baseline["backlog"][gun - 1],
+            "stres": baseline["stress"][gun - 1],
+        }
+        a_data = {
+            "kuyruk": full_record["backlog"],
+            "stres": full_record["stress"],
+        }
+        gunluk_kayit(
+            conn,
+            gun,
+            f_data,
+            a_data,
+            bugunku_soklar,
+            full_record["evolution"],
+            full_record["total_capacity"],
+        )
 
         if gun % 365 == 0:
             conn.commit()
-            print(f"Yıl {gun//365} Tamamlandı. Geleneksel Ağ Kuyruk: {gunluk_kuyruk_f:,} t | Antikırılgan Ağ Kuyruk: {gunluk_kuyruk_a:,} t", flush=True)
+            print(f"Yıl {gun//365} Tamamlandı. Geleneksel Ağ Kuyruk: {f_data['kuyruk']:,} t | Antikırılgan Ağ Kuyruk: {a_data['kuyruk']:,} t", flush=True)
+
+    full = run_simulation(FULL, shocks, demand, days=args.days, on_day=on_day)
+
+    kuyruk_fragile_toplam = sum(baseline["backlog"])
+    kuyruk_anti_toplam = sum(full["backlog"])
+
+    conn.commit()
+    conn.close()
 
     af_net_kazanc = ((kuyruk_fragile_toplam - kuyruk_anti_toplam) / kuyruk_fragile_toplam) * 100 if kuyruk_fragile_toplam > 0 else 0
     print("\n" + "="*50)
@@ -333,5 +468,4 @@ if __name__ == "__main__":
     print(f"EVRİMSEL KAZANÇ (AF SKORU)   : %{af_net_kazanc:.2f}")
     print("="*50)
 
-    conn.close()
     print("VERİ MÜHÜRLENDİ: lojistik_merkez.db oluşturuldu. Arayüz için hazır.")
