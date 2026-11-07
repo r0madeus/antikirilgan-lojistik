@@ -3,9 +3,16 @@ import json
 import math
 import random
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import networkx as nx
+
+
+# Tons shipped per step in "interleaved" allocation; also the granularity at
+# which demands compete for capacity within one day.
+CHUNK_TONS = 250
+
+ALLOCATION_MODES = ("sequential", "interleaved")
 
 
 @dataclass(frozen=True)
@@ -17,6 +24,18 @@ class SimConfig:
     risk_learning: bool = False
     capacity_growth: bool = False
     mobilization: bool = False
+    # How the demands of one day share capacity.  "sequential" ships each
+    # demand in full before looking at the next one (original, greedy
+    # behaviour); "interleaved" lets all demands compete in round-robin
+    # chunks of at most CHUNK_TONS tons.
+    allocation: str = "sequential"
+
+    def __post_init__(self):
+        if self.allocation not in ALLOCATION_MODES:
+            raise ValueError(
+                f"allocation must be one of {ALLOCATION_MODES}, "
+                f"got {self.allocation!r}"
+            )
 
 
 # Preset configurations used to separate the effects of each feature.
@@ -209,31 +228,52 @@ class LogisticsNetwork:
             else:
                 data['weight'] = data['sure_saat'] + (data['maliyet'] * 0.1)
 
-    def talebi_islet(self, kaynak, hedef, miktar, S_global, alpha_paket):
-        """Ship demand using current edge weights only.
+    def ship_once(self, kaynak, hedef, max_tons, S_global, alpha_paket):
+        """Ship at most ``max_tons`` tons once along the current best path.
+
+        Edge weights are recomputed from the current network state, the
+        shortest path is selected, and the bottleneck capacity of that path
+        limits the shipment.  Returns the number of tons actually shipped
+        (``0`` when no usable path exists, i.e. the bottleneck is ``<= 1``).
 
         There is no cross-shipment mode-transfer penalty: each route is
         evaluated independently from the current network state.
         """
+        if max_tons <= 0:
+            return 0
+
+        self.rotalama_agirliklarini_hesapla(S_global, alpha_paket)
+        try:
+            rota = nx.shortest_path(self.graph, source=kaynak, target=hedef, weight='weight')
+            detay = []
+            for i in range(len(rota)-1):
+                u, v = rota[i], rota[i+1]
+                key = min(self.graph[u][v], key=lambda k: self.graph[u][v][k].get('weight', 999999))
+                detay.append((u, v, key))
+
+            darbogaz = min([self.graph[u][v][k]['mevcut_kapasite'] for u, v, k in detay])
+            if darbogaz <= 1:
+                return 0
+
+            gonderim = min(max_tons, darbogaz)
+            for u, v, k in detay: self.graph[u][v][k]['mevcut_kapasite'] -= gonderim
+            return gonderim
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            return 0
+
+    def talebi_islet(self, kaynak, hedef, miktar, S_global, alpha_paket):
+        """Ship a whole demand in consecutive batches of up to 2500 tons.
+
+        This is the original sequential behaviour: each call keeps routing
+        the remaining amount until it is done or no path is left, returning
+        the unshipped remainder as backlog.
+        """
         kalan = miktar
         while kalan > 0:
-            self.rotalama_agirliklarini_hesapla(S_global, alpha_paket)
-            try:
-                rota = nx.shortest_path(self.graph, source=kaynak, target=hedef, weight='weight')
-                detay = []
-                for i in range(len(rota)-1):
-                    u, v = rota[i], rota[i+1]
-                    key = min(self.graph[u][v], key=lambda k: self.graph[u][v][k].get('weight', 999999))
-                    detay.append((u, v, key))
-                
-                darbogaz = min([self.graph[u][v][k]['mevcut_kapasite'] for u, v, k in detay])
-                if darbogaz <= 1: raise nx.NetworkXNoPath
-                
-                gonderim = min(kalan, 2500, darbogaz) 
-                for u, v, k in detay: self.graph[u][v][k]['mevcut_kapasite'] -= gonderim
-                kalan -= gonderim
-            except (nx.NetworkXNoPath, nx.NodeNotFound):
+            gonderim = self.ship_once(kaynak, hedef, min(kalan, 2500), S_global, alpha_paket)
+            if gonderim <= 0:
                 break
+            kalan -= gonderim
         return kalan # kuyruk döner
 
     def haftalik_ogrenme(self, aktif_gun):
@@ -289,6 +329,10 @@ def run_simulation(config, shocks, demand, days=7300, on_day=None):
     callback is invoked as ``on_day(day, record, shocks_for_day)`` after each
     simulated day; ``record`` contains backlog, stress, total_capacity,
     mobilized and evolution.
+
+    ``config.allocation`` selects how a day's demands share capacity:
+    ``"sequential"`` (default) ships each demand in full before the next one,
+    ``"interleaved"`` lets all demands compete in round-robin chunks.
     """
     nw = LogisticsNetwork(config)
     pending_backlog = {}
@@ -311,15 +355,70 @@ def run_simulation(config, shocks, demand, days=7300, on_day=None):
         mobilized = nw.gunluk_kapasiteleri_sifirla(S_global)
 
         daily_backlog = 0
-        for demand_entry in demand.get(gun, []):
-            source, target = demand_entry['kaynak'], demand_entry['hedef']
-            previous_backlog = pending_backlog.get((source, target), 0)
-            actual_amount = demand_entry['miktar'] + previous_backlog
-            remaining = nw.talebi_islet(
-                source, target, actual_amount, S_global, demand_entry['alpha']
-            )
-            pending_backlog[(source, target)] = remaining
-            daily_backlog += remaining
+        if config.allocation == "interleaved":
+            # Incremental assignment: all demands of the day compete for the
+            # same capacity in round-robin chunks instead of each demand
+            # emptying the network before the next one is looked at.  A
+            # demand is identified by its (source, target) pair, which is
+            # also the key of the carried backlog; duplicate entries for the
+            # same pair are merged so their backlog is never counted twice.
+            work = []
+            index_by_pair = {}
+            for demand_entry in demand.get(gun, []):
+                source, target = demand_entry['kaynak'], demand_entry['hedef']
+                pair = (source, target)
+                alpha = demand_entry['alpha']
+                if pair in index_by_pair:
+                    item = work[index_by_pair[pair]]
+                    item['remaining'] += demand_entry['miktar']
+                    item['alpha'] = max(item['alpha'], alpha)
+                else:
+                    index_by_pair[pair] = len(work)
+                    work.append({
+                        'kaynak': source,
+                        'hedef': target,
+                        # Amount due today: fresh demand plus the backlog
+                        # carried over from previous days for this pair.
+                        'remaining': demand_entry['miktar'] + pending_backlog.get(pair, 0),
+                        'alpha': alpha,
+                        'blocked': False,
+                    })
+            # Critical demands (alpha > 1) first, then the rest; the sort is
+            # stable, so both groups keep their original file order.
+            work.sort(key=lambda item: 0 if item['alpha'] > 1 else 1)
+
+            active = [item for item in work if item['remaining'] > 0]
+            while active:
+                for item in active:
+                    shipped = nw.ship_once(
+                        item['kaynak'], item['hedef'],
+                        min(CHUNK_TONS, item['remaining']),
+                        S_global, item['alpha'],
+                    )
+                    if shipped <= 0:
+                        # No usable path (bottleneck <= 1 or no route at
+                        # all): the demand stays back for the rest of the day.
+                        item['blocked'] = True
+                    else:
+                        item['remaining'] -= shipped
+                active = [
+                    item for item in active
+                    if item['remaining'] > 0 and not item['blocked']
+                ]
+
+            for item in work:
+                pending_backlog[(item['kaynak'], item['hedef'])] = item['remaining']
+                daily_backlog += item['remaining']
+        else:
+            for demand_entry in demand.get(gun, []):
+                source, target = demand_entry['kaynak'], demand_entry['hedef']
+                previous_backlog = pending_backlog.get((source, target), 0)
+                actual_amount = demand_entry['miktar'] + previous_backlog
+                remaining = nw.talebi_islet(
+                    source, target, actual_amount, S_global, demand_entry['alpha']
+                )
+                pending_backlog[(source, target)] = remaining
+                daily_backlog += remaining
 
         S_global = (0.7 * S_global) + (0.3 * min(daily_backlog / 50000.0, 1.0))
 
@@ -410,10 +509,21 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--days", type=int, default=7300)
+    parser.add_argument(
+        "--allocation",
+        choices=ALLOCATION_MODES,
+        default="sequential",
+        help="demand allocation mode: sequential ships each demand in full, "
+             "interleaved lets all demands compete in chunks "
+             "(default: sequential)",
+    )
     args = parser.parse_args()
 
     print("[ SİMÜLASYON BAŞLATILIYOR: 20 YIL, GÖLGE İKİZ PROTOKOLÜ ]")
-    print(f"Seed: {args.seed} | Days: {args.days}")
+    print(f"Seed: {args.seed} | Days: {args.days} | Allocation: {args.allocation}")
+
+    baseline_config = replace(BASELINE, allocation=args.allocation)
+    full_config = replace(FULL, allocation=args.allocation)
 
     with open('data/nodes.json', 'r', encoding='utf-8') as f:
         nodes = json.load(f)
@@ -426,7 +536,7 @@ if __name__ == "__main__":
 
     conn = veritabani_hazirla()
 
-    baseline = run_simulation(BASELINE, shocks, demand, days=args.days)
+    baseline = run_simulation(baseline_config, shocks, demand, days=args.days)
 
     def on_day(gun, full_record, bugunku_soklar):
         f_data = {
@@ -451,7 +561,7 @@ if __name__ == "__main__":
             conn.commit()
             print(f"Yıl {gun//365} Tamamlandı. Geleneksel Ağ Kuyruk: {f_data['kuyruk']:,} t | Antikırılgan Ağ Kuyruk: {a_data['kuyruk']:,} t", flush=True)
 
-    full = run_simulation(FULL, shocks, demand, days=args.days, on_day=on_day)
+    full = run_simulation(full_config, shocks, demand, days=args.days, on_day=on_day)
 
     kuyruk_fragile_toplam = sum(baseline["backlog"])
     kuyruk_anti_toplam = sum(full["backlog"])

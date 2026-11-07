@@ -2,7 +2,9 @@
 
 For every seed in ``--start-seed .. --start-seed + --seeds - 1`` this script
 runs all five presets from ``engine.py`` on identical shocks and demand, then
-writes three CSV files:
+writes three CSV files.  ``--allocation`` selects how the demands of one day
+share capacity (``sequential`` or ``interleaved``); the chosen mode is applied
+to every preset and recorded in an ``allocation`` column of each CSV.
 
 * ``runs.csv``    - one row per (seed, config) simulation
 * ``summary.csv`` - mean and 95% CI per config
@@ -21,8 +23,10 @@ import multiprocessing as mp
 import os
 import statistics
 import sys
+from dataclasses import replace
 
 from engine import (
+    ALLOCATION_MODES,
     BASELINE,
     CAPACITY_ONLY,
     FULL,
@@ -128,6 +132,7 @@ def _run_job(job):
     return {
         "seed": seed,
         "config": config.name,
+        "allocation": config.allocation,
         "backlog_ton_days": backlog_ton_days,
         "peak_backlog": max(backlog) if backlog else 0,
         "days_with_backlog": sum(1 for value in backlog if value > 0),
@@ -177,6 +182,7 @@ def _format_runs_rows(rows):
         formatted.append({
             "seed": str(row["seed"]),
             "config": row["config"],
+            "allocation": row["allocation"],
             "backlog_ton_days": f"{row['backlog_ton_days']:.6f}",
             "peak_backlog": str(row["peak_backlog"]),
             "days_with_backlog": str(row["days_with_backlog"]),
@@ -207,6 +213,7 @@ def _summarise(rows):
 
         summary.append({
             "config": config.name,
+            "allocation": selected[0]["allocation"] if selected else "",
             "n": len(selected),
             "mean_backlog_ton_days": backlog_mean,
             "ci95_low_backlog_ton_days": backlog_low,
@@ -224,6 +231,11 @@ def _summarise(rows):
 def _paired_comparisons(rows_by_key, seeds):
     """Per-seed relative reductions, then mean/CI and win counts."""
     comparisons = []
+    # Every row of a run shares the same allocation mode, so the first one
+    # is enough to label the comparisons.
+    allocation = (
+        next(iter(rows_by_key.values()))["allocation"] if rows_by_key else ""
+    )
     for reference, candidate in PAIRS:
         relative = []
         wins = 0
@@ -245,6 +257,7 @@ def _paired_comparisons(rows_by_key, seeds):
         comparisons.append({
             "reference": reference.name,
             "config": candidate.name,
+            "allocation": allocation,
             "n": n_total,
             "n_compared": len(relative),
             "n_skipped_zero_ref": n_total - len(relative),
@@ -303,6 +316,14 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--out", default="results",
                         help="output directory (default: results)")
+    parser.add_argument(
+        "--allocation",
+        choices=ALLOCATION_MODES,
+        default="sequential",
+        help="demand allocation mode applied to every config: sequential "
+             "ships each demand in full, interleaved lets all demands of a "
+             "day compete for capacity in chunks (default: sequential)",
+    )
     args = parser.parse_args(argv)
     if args.seeds < 1:
         parser.error("--seeds must be at least 1")
@@ -328,13 +349,19 @@ def main(argv=None):
             return 1
 
     seeds = list(range(args.start_seed, args.start_seed + args.seeds))
-    tasks = [(seed, config, args.days) for seed in seeds for config in CONFIGS]
+    # The allocation mode is applied to a copy of every preset; names stay
+    # unchanged, so the CSVs keep their config labels and only gain a column.
+    configs = [
+        replace(config, allocation=args.allocation) for config in CONFIGS
+    ]
+    tasks = [(seed, config, args.days) for seed in seeds for config in configs]
     total = len(tasks)
 
-    print(f"Configs: {', '.join(config.name for config in CONFIGS)}")
+    print(f"Configs: {', '.join(config.name for config in configs)}")
     print(
         f"Seeds: {seeds[0]}..{seeds[-1]} ({len(seeds)}) | Days: {args.days} | "
-        f"Workers: {args.workers} | Jobs: {total}"
+        f"Allocation: {args.allocation} | Workers: {args.workers} | "
+        f"Jobs: {total}"
     )
     print(f"Output directory: {os.path.abspath(args.out)}")
     print()
@@ -369,6 +396,7 @@ def main(argv=None):
         [
             "seed",
             "config",
+            "allocation",
             "backlog_ton_days",
             "peak_backlog",
             "days_with_backlog",
