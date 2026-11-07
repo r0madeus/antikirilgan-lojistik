@@ -1,0 +1,488 @@
+"""Multi-seed benchmark of the engine's feature presets.
+
+For every seed in ``--start-seed .. --start-seed + --seeds - 1`` this script
+runs all five presets from ``engine.py`` on identical shocks and demand, then
+writes three CSV files:
+
+* ``runs.csv``    - one row per (seed, config) simulation
+* ``summary.csv`` - mean and 95% CI per config
+* ``paired.csv``  - per-seed paired relative reductions against reference configs
+
+Only the standard library and networkx (via ``engine``) are used.  The data
+files are loaded with the relative paths ``data/...`` used by ``engine.py``,
+so this script must be run from the project root.
+"""
+
+import argparse
+import csv
+import json
+import math
+import multiprocessing as mp
+import os
+import statistics
+import sys
+
+from engine import (
+    BASELINE,
+    CAPACITY_ONLY,
+    FULL,
+    ROUTING,
+    ROUTING_LEARNING,
+    generate_demand,
+    generate_shocks,
+    run_simulation,
+)
+
+
+CONFIGS = [BASELINE, ROUTING, ROUTING_LEARNING, CAPACITY_ONLY, FULL]
+
+# (reference, candidate) pairs compared per seed.  Positive relative reduction
+# means the candidate had less backlog than the reference.
+PAIRS = [
+    (BASELINE, ROUTING),
+    (BASELINE, ROUTING_LEARNING),
+    (BASELINE, CAPACITY_ONLY),
+    (BASELINE, FULL),
+    (ROUTING, ROUTING_LEARNING),
+    (CAPACITY_ONLY, FULL),
+]
+
+# Worker-local cache for the immutable input files.  Each spawned worker
+# process loads them once and reuses them for all of its jobs.
+_WORKER_DATA = {}
+
+
+def _load_worker_data():
+    """Load nodes, demand model and baseline edge capacity for a worker."""
+    if not _WORKER_DATA:
+        with open(os.path.join("data", "nodes.json"), "r", encoding="utf-8") as f:
+            nodes = json.load(f)
+        with open(os.path.join("data", "demand.json"), "r", encoding="utf-8") as f:
+            demand_model = json.load(f)
+        with open(os.path.join("data", "edges.json"), "r", encoding="utf-8") as f:
+            edges = json.load(f)
+        _WORKER_DATA["node_ids"] = [node["id"] for node in nodes]
+        _WORKER_DATA["demand_model"] = demand_model
+        # base_total is the sum of the nominal capacities in data/edges.json;
+        # every extra-capacity metric is measured against this constant.
+        _WORKER_DATA["base_total"] = sum(edge["kapasite_ton"] for edge in edges)
+    return (
+        _WORKER_DATA["node_ids"],
+        _WORKER_DATA["demand_model"],
+        _WORKER_DATA["base_total"],
+    )
+
+
+def _mean_ci(values):
+    """Return (mean, ci95_low, ci95_high) using the normal approximation.
+
+    The CI is ``mean +- 1.96 * stdev / sqrt(n)`` with the sample standard
+    deviation from the statistics module.  With fewer than two values the CI
+    collapses to the mean (no dispersion can be estimated).
+    """
+    n = len(values)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    mean = statistics.mean(values)
+    if n < 2:
+        return mean, mean, mean
+    margin = 1.96 * statistics.stdev(values) / math.sqrt(n)
+    return mean, mean - margin, mean + margin
+
+
+def _run_job(job):
+    """Run one (seed, config) simulation and return its metrics row.
+
+    This is a top-level function so that Windows' spawn start method can
+    import and call it in a child process.
+    """
+    seed, config, days = job
+    node_ids, demand_model, base_total = _load_worker_data()
+
+    # Each job regenerates the inputs from the seed so every config with the
+    # same seed sees exactly the same shocks and demand.
+    shocks = generate_shocks(seed, days, node_ids)
+    demand = generate_demand(seed, days, demand_model)
+    result = run_simulation(config, shocks, demand, days=days)
+
+    backlog = result["backlog"]
+    capacity = result["total_capacity"]
+    mobilized = result["mobilized"]
+
+    half = days // 2
+    backlog_ton_days = sum(backlog)
+    mobilized_days = sum(1 for flag in mobilized if flag)
+
+    # On mobilized days the engine allocates
+    # kapasite_ton * 1.15 * 1.5 * (1 - shock_reduction) per edge.  Compared
+    # with the 1.0 factor, the released extra capacity is
+    # 0.5 * 1.15 * kapasite_ton * (1 - shock_reduction) per edge, i.e.
+    # 0.5 * 1.15 * total_capacity * (1 - shock_reduction) over the network.
+    # Ignoring the (1 - shock_reduction) term yields the upper bound of the
+    # extra capacity the 1.5x mobilization factor released on that day; the
+    # engine-reported total_capacity is used as specified.
+    mobilization_extra_ton_days = sum(
+        0.5 * 1.15 * cap for cap, flag in zip(capacity, mobilized) if flag
+    )
+
+    return {
+        "seed": seed,
+        "config": config.name,
+        "backlog_ton_days": backlog_ton_days,
+        "peak_backlog": max(backlog) if backlog else 0,
+        "days_with_backlog": sum(1 for value in backlog if value > 0),
+        "backlog_first_half": sum(backlog[:half]),
+        "backlog_second_half": sum(backlog[half:]),
+        "mean_total_capacity": statistics.mean(capacity) if capacity else 0.0,
+        "extra_capacity_ton_days": sum(cap - base_total for cap in capacity),
+        "mobilized_days": mobilized_days,
+        "mobilization_extra_ton_days": mobilization_extra_ton_days,
+    }
+
+
+def _write_csv(path, fieldnames, rows):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({name: row[name] for name in fieldnames})
+
+
+def _print_table(headers, rows, right_align=()):
+    """Print a plain fixed-width table (no third-party formatting library)."""
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(str(cell)))
+
+    def render(cells, pad=" "):
+        parts = []
+        for index, cell in enumerate(cells):
+            text = str(cell)
+            parts.append(text.rjust(widths[index]) if index in right_align
+                         else text.ljust(widths[index], pad))
+        return "  ".join(parts)
+
+    header_line = render(headers)
+    print(header_line)
+    print("-" * len(header_line))
+    for row in rows:
+        print(render(row))
+    print()
+
+
+def _format_runs_rows(rows):
+    formatted = []
+    for row in rows:
+        formatted.append({
+            "seed": str(row["seed"]),
+            "config": row["config"],
+            "backlog_ton_days": f"{row['backlog_ton_days']:.6f}",
+            "peak_backlog": str(row["peak_backlog"]),
+            "days_with_backlog": str(row["days_with_backlog"]),
+            "backlog_first_half": str(row["backlog_first_half"]),
+            "backlog_second_half": str(row["backlog_second_half"]),
+            "mean_total_capacity": f"{row['mean_total_capacity']:.6f}",
+            "extra_capacity_ton_days": f"{row['extra_capacity_ton_days']:.6f}",
+            "mobilized_days": str(row["mobilized_days"]),
+            "mobilization_extra_ton_days": (
+                f"{row['mobilization_extra_ton_days']:.6f}"
+            ),
+        })
+    return formatted
+
+
+def _summarise(rows):
+    """Aggregate per-run rows into one summary row per config."""
+    summary = []
+    for config in CONFIGS:
+        selected = [row for row in rows if row["config"] == config.name]
+        backlog_values = [row["backlog_ton_days"] for row in selected]
+        extra_values = [row["extra_capacity_ton_days"] for row in selected]
+        mobilized_values = [row["mobilized_days"] for row in selected]
+
+        backlog_mean, backlog_low, backlog_high = _mean_ci(backlog_values)
+        extra_mean, extra_low, extra_high = _mean_ci(extra_values)
+        mob_mean, mob_low, mob_high = _mean_ci(mobilized_values)
+
+        summary.append({
+            "config": config.name,
+            "n": len(selected),
+            "mean_backlog_ton_days": backlog_mean,
+            "ci95_low_backlog_ton_days": backlog_low,
+            "ci95_high_backlog_ton_days": backlog_high,
+            "mean_extra_capacity_ton_days": extra_mean,
+            "ci95_low_extra_capacity_ton_days": extra_low,
+            "ci95_high_extra_capacity_ton_days": extra_high,
+            "mean_mobilized_days": mob_mean,
+            "ci95_low_mobilized_days": mob_low,
+            "ci95_high_mobilized_days": mob_high,
+        })
+    return summary
+
+
+def _paired_comparisons(rows_by_key, seeds):
+    """Per-seed relative reductions, then mean/CI and win counts."""
+    comparisons = []
+    for reference, candidate in PAIRS:
+        relative = []
+        wins = 0
+        n_total = len(seeds)
+        for seed in seeds:
+            ref_backlog = rows_by_key[(seed, reference.name)]["backlog_ton_days"]
+            cfg_backlog = rows_by_key[(seed, candidate.name)]["backlog_ton_days"]
+            # Wins are counted over all seeds; a seed with a zero reference
+            # can never be a win because a backlog cannot be negative.
+            if cfg_backlog < ref_backlog:
+                wins += 1
+            # A zero reference gives no meaningful percentage change, so the
+            # seed is excluded from the relative-reduction statistics.
+            if ref_backlog == 0:
+                continue
+            relative.append(100.0 * (ref_backlog - cfg_backlog) / ref_backlog)
+
+        mean, low, high = _mean_ci(relative)
+        comparisons.append({
+            "reference": reference.name,
+            "config": candidate.name,
+            "n": n_total,
+            "n_compared": len(relative),
+            "n_skipped_zero_ref": n_total - len(relative),
+            "mean_relative_reduction_pct": mean,
+            "ci95_low": low,
+            "ci95_high": high,
+            "wins": wins,
+        })
+    return comparisons
+
+
+def _learning_scores(rows):
+    """Per-seed first-half vs second-half reduction (old dashboard score)."""
+    scores = []
+    for config in CONFIGS:
+        selected = [row for row in rows if row["config"] == config.name]
+        values = []
+        skipped = 0
+        for row in selected:
+            first = row["backlog_first_half"]
+            second = row["backlog_second_half"]
+            if first == 0:
+                skipped += 1
+                continue
+            values.append(100.0 * (first - second) / first)
+        mean, low, high = _mean_ci(values)
+        scores.append({
+            "config": config.name,
+            "n": len(values),
+            "skipped_zero_first_half": skipped,
+            "mean_score_pct": mean,
+            "ci95_low": low,
+            "ci95_high": high,
+        })
+    return scores
+
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run every engine preset over multiple seeds and report which "
+            "feature actually reduces backlog."
+        )
+    )
+    parser.add_argument("--seeds", type=int, default=30,
+                        help="number of seeds to simulate (default: 30)")
+    parser.add_argument("--start-seed", type=int, default=1000,
+                        help="first seed; seeds are start..start+n-1 "
+                             "(default: 1000)")
+    parser.add_argument("--days", type=int, default=7300,
+                        help="simulated days per run (default: 7300)")
+    parser.add_argument(
+        "--workers", type=int,
+        default=max(1, (os.cpu_count() or 1) - 1),
+        help="parallel worker processes (default: cpu_count - 1)",
+    )
+    parser.add_argument("--out", default="results",
+                        help="output directory (default: results)")
+    args = parser.parse_args(argv)
+    if args.seeds < 1:
+        parser.error("--seeds must be at least 1")
+    if args.days < 1:
+        parser.error("--days must be at least 1")
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+    return args
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+
+    # engine.LogisticsNetwork opens data/... with relative paths, and the
+    # spawned workers inherit this process's working directory.
+    for relative_path in ("data/nodes.json", "data/demand.json", "data/edges.json"):
+        if not os.path.isfile(relative_path):
+            print(
+                f"error: cannot find {relative_path!r}; run this script from "
+                "the project root",
+                file=sys.stderr,
+            )
+            return 1
+
+    seeds = list(range(args.start_seed, args.start_seed + args.seeds))
+    tasks = [(seed, config, args.days) for seed in seeds for config in CONFIGS]
+    total = len(tasks)
+
+    print(f"Configs: {', '.join(config.name for config in CONFIGS)}")
+    print(
+        f"Seeds: {seeds[0]}..{seeds[-1]} ({len(seeds)}) | Days: {args.days} | "
+        f"Workers: {args.workers} | Jobs: {total}"
+    )
+    print(f"Output directory: {os.path.abspath(args.out)}")
+    print()
+
+    # Spawn keeps behaviour identical to Windows on every platform and keeps
+    # each worker's engine/networkx state isolated.
+    context = mp.get_context("spawn")
+    rows = []
+    with context.Pool(processes=args.workers) as pool:
+        completed = 0
+        for row in pool.imap_unordered(_run_job, tasks):
+            completed += 1
+            rows.append(row)
+            print(
+                f"[{completed:>4}/{total}] seed={row['seed']} "
+                f"config={row['config']:<17} "
+                f"backlog_ton_days={row['backlog_ton_days']:,.0f}",
+                flush=True,
+            )
+    print()
+
+    # Keep output deterministic regardless of completion order.
+    config_order = {config.name: index for index, config in enumerate(CONFIGS)}
+    rows.sort(key=lambda row: (row["seed"], config_order[row["config"]]))
+    rows_by_key = {(row["seed"], row["config"]): row for row in rows}
+
+    os.makedirs(args.out, exist_ok=True)
+
+    runs_path = os.path.join(args.out, "runs.csv")
+    _write_csv(
+        runs_path,
+        [
+            "seed",
+            "config",
+            "backlog_ton_days",
+            "peak_backlog",
+            "days_with_backlog",
+            "backlog_first_half",
+            "backlog_second_half",
+            "mean_total_capacity",
+            "extra_capacity_ton_days",
+            "mobilized_days",
+            "mobilization_extra_ton_days",
+        ],
+        _format_runs_rows(rows),
+    )
+
+    summary = _summarise(rows)
+    summary_path = os.path.join(args.out, "summary.csv")
+    _write_csv(summary_path, list(summary[0].keys()), [
+        {key: (f"{value:.6f}" if isinstance(value, float) else value)
+         for key, value in row.items()}
+        for row in summary
+    ])
+
+    comparisons = _paired_comparisons(rows_by_key, seeds)
+    paired_path = os.path.join(args.out, "paired.csv")
+    _write_csv(paired_path, list(comparisons[0].keys()), [
+        {key: (f"{value:.6f}" if isinstance(value, float) else value)
+         for key, value in row.items()}
+        for row in comparisons
+    ])
+
+    # --- Printed tables -----------------------------------------------------
+    print("Summary per config (backlog in ton-days, mean and 95% CI)")
+    _print_table(
+        ["config", "n", "backlog mean", "95% CI low", "95% CI high",
+         "extra capacity mean", "extra capacity 95% CI", "mobilized days mean"],
+        [
+            [
+                row["config"],
+                row["n"],
+                f"{row['mean_backlog_ton_days']:,.1f}",
+                f"{row['ci95_low_backlog_ton_days']:,.1f}",
+                f"{row['ci95_high_backlog_ton_days']:,.1f}",
+                f"{row['mean_extra_capacity_ton_days']:,.1f}",
+                (f"{row['ci95_low_extra_capacity_ton_days']:,.1f} .. "
+                 f"{row['ci95_high_extra_capacity_ton_days']:,.1f}"),
+                f"{row['mean_mobilized_days']:,.1f}",
+            ]
+            for row in summary
+        ],
+        right_align=(1, 2, 3, 4, 5, 6, 7),
+    )
+
+    print("Paired per-seed comparisons (positive reduction = candidate has less backlog)")
+    _print_table(
+        ["reference", "config", "n", "skipped (ref=0)", "mean reduction %",
+         "95% CI low", "95% CI high", "wins"],
+        [
+            [
+                f"{row['reference']}",
+                f"{row['config']}",
+                f"{row['n_compared']}/{row['n']}",
+                row["n_skipped_zero_ref"],
+                f"{row['mean_relative_reduction_pct']:+.2f}",
+                f"{row['ci95_low']:+.2f}",
+                f"{row['ci95_high']:+.2f}",
+                f"{row['wins']}/{row['n']}",
+            ]
+            for row in comparisons
+        ],
+        right_align=(2, 3, 4, 5, 6, 7),
+    )
+    print("(wins are counted over all seeds, including those where the reference was 0)")
+
+    significant = [
+        row for row in comparisons
+        if row["n_compared"] > 1 and row["ci95_low"] > 0
+    ]
+    if significant:
+        print(
+            "Pairs whose 95% CI excludes zero (candidate reliably reduces backlog): "
+            + ", ".join(
+                f"{row['config']} vs {row['reference']}" for row in significant
+            )
+        )
+    else:
+        print("No pair has a 95% CI entirely above zero.")
+    print()
+
+    learning = _learning_scores(rows)
+    print(
+        "Learning score per config, for reference only "
+        "(100 * (first half - second half) / first half)"
+    )
+    _print_table(
+        ["config", "n", "skipped (first half=0)", "mean %", "95% CI low",
+         "95% CI high"],
+        [
+            [
+                row["config"],
+                row["n"],
+                row["skipped_zero_first_half"],
+                f"{row['mean_score_pct']:+.2f}",
+                f"{row['ci95_low']:+.2f}",
+                f"{row['ci95_high']:+.2f}",
+            ]
+            for row in learning
+        ],
+        right_align=(1, 2, 3, 4, 5),
+    )
+
+    print(f"Wrote {runs_path}")
+    print(f"Wrote {summary_path}")
+    print(f"Wrote {paired_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
