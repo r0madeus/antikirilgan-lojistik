@@ -3,8 +3,9 @@
 For every seed in ``--start-seed .. --start-seed + --seeds - 1`` this script
 runs all five presets from ``engine.py`` on identical shocks and demand, then
 writes three CSV files.  ``--allocation`` selects how the demands of one day
-share capacity (``sequential`` or ``interleaved``); the chosen mode is applied
-to every preset and recorded in an ``allocation`` column of each CSV.
+share capacity (``sequential`` or ``interleaved``); ``--shock-timing``
+selects when a day's shocks are revealed (``known`` or ``in_transit``).  Both
+modes are applied to every preset and recorded in their own column of each CSV.
 
 * ``runs.csv``    - one row per (seed, config) simulation
 * ``summary.csv`` - mean and 95% CI per config
@@ -33,6 +34,7 @@ from engine import (
     ROUTING,
     ROUTING_CAPACITY,
     ROUTING_LEARNING,
+    SHOCK_TIMINGS,
     generate_demand,
     generate_shocks,
     run_simulation,
@@ -117,6 +119,7 @@ def _run_job(job):
     backlog = result["backlog"]
     capacity = result["total_capacity"]
     mobilized = result["mobilized"]
+    in_transit_lost = result["in_transit_lost"]
 
     half = days // 2
     backlog_ton_days = sum(backlog)
@@ -138,6 +141,7 @@ def _run_job(job):
         "seed": seed,
         "config": config.name,
         "allocation": config.allocation,
+        "shock_timing": config.shock_timing,
         "backlog_ton_days": backlog_ton_days,
         "peak_backlog": max(backlog) if backlog else 0,
         "days_with_backlog": sum(1 for value in backlog if value > 0),
@@ -147,6 +151,7 @@ def _run_job(job):
         "extra_capacity_ton_days": sum(cap - base_total for cap in capacity),
         "mobilized_days": mobilized_days,
         "mobilization_extra_ton_days": mobilization_extra_ton_days,
+        "in_transit_lost_tons": sum(in_transit_lost),
     }
 
 
@@ -188,6 +193,7 @@ def _format_runs_rows(rows):
             "seed": str(row["seed"]),
             "config": row["config"],
             "allocation": row["allocation"],
+            "shock_timing": row["shock_timing"],
             "backlog_ton_days": f"{row['backlog_ton_days']:.6f}",
             "peak_backlog": str(row["peak_backlog"]),
             "days_with_backlog": str(row["days_with_backlog"]),
@@ -199,6 +205,7 @@ def _format_runs_rows(rows):
             "mobilization_extra_ton_days": (
                 f"{row['mobilization_extra_ton_days']:.6f}"
             ),
+            "in_transit_lost_tons": str(row["in_transit_lost_tons"]),
         })
     return formatted
 
@@ -219,6 +226,7 @@ def _summarise(rows):
         summary.append({
             "config": config.name,
             "allocation": selected[0]["allocation"] if selected else "",
+            "shock_timing": selected[0]["shock_timing"] if selected else "",
             "n": len(selected),
             "mean_backlog_ton_days": backlog_mean,
             "ci95_low_backlog_ton_days": backlog_low,
@@ -236,10 +244,13 @@ def _summarise(rows):
 def _paired_comparisons(rows_by_key, seeds):
     """Per-seed relative reductions, then mean/CI and win counts."""
     comparisons = []
-    # Every row of a run shares the same allocation mode, so the first one
-    # is enough to label the comparisons.
+    # Every row of a run shares the same allocation and shock-timing modes,
+    # so the first one is enough to label the comparisons.
     allocation = (
         next(iter(rows_by_key.values()))["allocation"] if rows_by_key else ""
+    )
+    shock_timing = (
+        next(iter(rows_by_key.values()))["shock_timing"] if rows_by_key else ""
     )
     for reference, candidate in PAIRS:
         relative = []
@@ -263,6 +274,7 @@ def _paired_comparisons(rows_by_key, seeds):
             "reference": reference.name,
             "config": candidate.name,
             "allocation": allocation,
+            "shock_timing": shock_timing,
             "n": n_total,
             "n_compared": len(relative),
             "n_skipped_zero_ref": n_total - len(relative),
@@ -329,6 +341,14 @@ def _parse_args(argv=None):
              "ships each demand in full, interleaved lets all demands of a "
              "day compete for capacity in chunks (default: sequential)",
     )
+    parser.add_argument(
+        "--shock-timing",
+        choices=SHOCK_TIMINGS,
+        default="known",
+        help="when a day's shocks are revealed, applied to every config: "
+             "known before routing, in_transit after routing so they hit "
+             "shipments already on the road (default: known)",
+    )
     args = parser.parse_args(argv)
     if args.seeds < 1:
         parser.error("--seeds must be at least 1")
@@ -354,10 +374,16 @@ def main(argv=None):
             return 1
 
     seeds = list(range(args.start_seed, args.start_seed + args.seeds))
-    # The allocation mode is applied to a copy of every preset; names stay
-    # unchanged, so the CSVs keep their config labels and only gain a column.
+    # The allocation and shock-timing modes are applied to a copy of every
+    # preset; names stay unchanged, so the CSVs keep their config labels and
+    # only gain columns.
     configs = [
-        replace(config, allocation=args.allocation) for config in CONFIGS
+        replace(
+            config,
+            allocation=args.allocation,
+            shock_timing=args.shock_timing,
+        )
+        for config in CONFIGS
     ]
     tasks = [(seed, config, args.days) for seed in seeds for config in configs]
     total = len(tasks)
@@ -365,8 +391,8 @@ def main(argv=None):
     print(f"Configs: {', '.join(config.name for config in configs)}")
     print(
         f"Seeds: {seeds[0]}..{seeds[-1]} ({len(seeds)}) | Days: {args.days} | "
-        f"Allocation: {args.allocation} | Workers: {args.workers} | "
-        f"Jobs: {total}"
+        f"Allocation: {args.allocation} | Shock timing: {args.shock_timing} | "
+        f"Workers: {args.workers} | Jobs: {total}"
     )
     print(f"Output directory: {os.path.abspath(args.out)}")
     print()
@@ -402,6 +428,7 @@ def main(argv=None):
             "seed",
             "config",
             "allocation",
+            "shock_timing",
             "backlog_ton_days",
             "peak_backlog",
             "days_with_backlog",
@@ -411,6 +438,7 @@ def main(argv=None):
             "extra_capacity_ton_days",
             "mobilized_days",
             "mobilization_extra_ton_days",
+            "in_transit_lost_tons",
         ],
         _format_runs_rows(rows),
     )

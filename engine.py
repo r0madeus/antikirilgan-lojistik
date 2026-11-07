@@ -14,6 +14,11 @@ CHUNK_TONS = 250
 
 ALLOCATION_MODES = ("sequential", "interleaved")
 
+# When a day's new shocks become known.  "known" reveals them before routing
+# (original behaviour); "in_transit" reveals them after routing so they only
+# hit freight that is already on the road.
+SHOCK_TIMINGS = ("known", "in_transit")
+
 
 @dataclass(frozen=True)
 class SimConfig:
@@ -29,12 +34,20 @@ class SimConfig:
     # behaviour); "interleaved" lets all demands compete in round-robin
     # chunks of at most CHUNK_TONS tons.
     allocation: str = "sequential"
+    # Whether the day's shocks are known before freight is routed ("known",
+    # original behaviour) or revealed only after routing ("in_transit").
+    shock_timing: str = "known"
 
     def __post_init__(self):
         if self.allocation not in ALLOCATION_MODES:
             raise ValueError(
                 f"allocation must be one of {ALLOCATION_MODES}, "
                 f"got {self.allocation!r}"
+            )
+        if self.shock_timing not in SHOCK_TIMINGS:
+            raise ValueError(
+                f"shock_timing must be one of {SHOCK_TIMINGS}, "
+                f"got {self.shock_timing!r}"
             )
 
 
@@ -177,6 +190,9 @@ class LogisticsNetwork:
         self.lambda_sok = 0.8
         self.lambda_sifa = 0.20
         self.epsilon = 0.15
+        # When set to a list, ship_once records every successful shipment here
+        # so the caller can apply in-transit damage afterwards.
+        self.shipment_log = None
 
     def _build_network(self):
         with open('data/nodes.json', 'r', encoding='utf-8') as f: nodes = json.load(f)
@@ -190,22 +206,48 @@ class LogisticsNetwork:
                                 mevcut_kapasite=e['kapasite_ton'], temel_risk=e['temel_risk'], 
                                 guncel_risk=e['temel_risk'], mod=e['mod'], gamma=1.5 if e['mod']=='DEMIRYOLU' else 0.8)
 
+    @staticmethod
+    def _edge_shock_effect(shock, u, v, data):
+        """Capacity reduction one shock imposes on the edge ``(u, v, data)``.
+
+        This is the single damage rule shared by gunluk_kapasiteleri_sifirla
+        and the in-transit damage step.
+        """
+        if shock['hedef_tipi'] == 'kenar' and shock['hedef_id'][0] == data['id']:
+            return 1.0 if shock['etki'] == 'kapanma' else 0.5
+        if shock['hedef_tipi'] == 'dugum' and (
+            u in shock['hedef_id'] or v in shock['hedef_id']
+        ):
+            return 1.0 if shock['etki'] == 'kapanma' else 0.5
+        return 0.0
+
     def gunluk_kapasiteleri_sifirla(self, S_global=0.1):
         seferberlik = 1.5 if (self.config.mobilization and S_global > 0.7) else 1.0
 
         for u, v, key, data in self.graph.edges(keys=True, data=True):
             daralma = 0
             for s in self.aktif_soklar:
-                if s['hedef_tipi'] == 'kenar' and s['hedef_id'][0] == data['id']:
-                    daralma = max(daralma, 1.0 if s['etki'] == 'kapanma' else 0.5)
-                elif s['hedef_tipi'] == 'dugum' and (u in s['hedef_id'] or v in s['hedef_id']):
-                    daralma = max(daralma, 1.0 if s['etki'] == 'kapanma' else 0.5)
+                daralma = max(daralma, self._edge_shock_effect(s, u, v, data))
             
             gunluk_aloke_edilen = int((data['kapasite_ton'] * 1.15) * seferberlik * (1 - daralma))
             data['mevcut_kapasite'] = gunluk_aloke_edilen
             data['gunluk_baslangic'] = gunluk_aloke_edilen
 
         return seferberlik > 1.0
+
+    def _in_transit_damage(self, edges, todays_shocks):
+        """Worst capacity reduction today's shocks inflict on a shipment.
+
+        ``edges`` is the list of ``(u, v, key)`` triples recorded in the
+        shipment log.  The damage is the maximum effect over those edges, so
+        a fully closed edge dominates a half-capacity one.
+        """
+        damage = 0.0
+        for u, v, key in edges:
+            data = self.graph[u][v][key]
+            for shock in todays_shocks:
+                damage = max(damage, self._edge_shock_effect(shock, u, v, data))
+        return damage
 
     def rotalama_agirliklarini_hesapla(self, S_global, alpha_paket):
         for u, v, key, data in self.graph.edges(keys=True, data=True):
@@ -264,6 +306,12 @@ class LogisticsNetwork:
 
             gonderim = min(max_tons, darbogaz)
             for u, v, k in detay: self.graph[u][v][k]['mevcut_kapasite'] -= gonderim
+            if self.shipment_log is not None:
+                self.shipment_log.append({
+                    "pair": (kaynak, hedef),
+                    "edges": list(detay),
+                    "tons": gonderim,
+                })
             return gonderim
         except (nx.NetworkXNoPath, nx.NodeNotFound):
             return 0
@@ -335,11 +383,16 @@ def run_simulation(config, shocks, demand, days=7300, on_day=None):
     so every config sees exactly the same inputs. The optional ``on_day``
     callback is invoked as ``on_day(day, record, shocks_for_day)`` after each
     simulated day; ``record`` contains backlog, stress, total_capacity,
-    mobilized and evolution.
+    mobilized, evolution and in_transit_lost.
 
     ``config.allocation`` selects how a day's demands share capacity:
     ``"sequential"`` (default) ships each demand in full before the next one,
     ``"interleaved"`` lets all demands compete in round-robin chunks.
+
+    ``config.shock_timing`` selects when a day's shocks are revealed:
+    ``"known"`` (default) before routing, ``"in_transit"`` after routing so
+    they damage the shipments already on the road and add the lost tons to
+    that pair's backlog.
     """
     nw = LogisticsNetwork(config)
     pending_backlog = {}
@@ -350,13 +403,22 @@ def run_simulation(config, shocks, demand, days=7300, on_day=None):
     capacity_series = []
     mobilized_series = []
     evolution_series = []
+    in_transit_lost_series = []
 
     for gun in range(1, days + 1):
         nw.aktif_soklar = [s for s in nw.aktif_soklar if s.get('bitis_gunu', 0) > gun]
-        for shock in shocks.get(gun, []):
-            shock_copy = shock.copy()
-            shock_copy['bitis_gunu'] = gun + shock_copy['sure_gun']
-            nw.aktif_soklar.append(shock_copy)
+        in_transit = config.shock_timing == "in_transit"
+        todays_shocks = []
+        if in_transit:
+            # Today's shocks are not revealed yet: capacity is set from the
+            # shocks that were already active before today only, and every
+            # successful shipment is recorded so it can be damaged below.
+            nw.shipment_log = []
+        else:
+            for shock in shocks.get(gun, []):
+                shock_copy = shock.copy()
+                shock_copy['bitis_gunu'] = gun + shock_copy['sure_gun']
+                nw.aktif_soklar.append(shock_copy)
 
         # This uses the stress level from the end of the previous day.
         mobilized = nw.gunluk_kapasiteleri_sifirla(S_global)
@@ -427,10 +489,35 @@ def run_simulation(config, shocks, demand, days=7300, on_day=None):
                 pending_backlog[(source, target)] = remaining
                 daily_backlog += remaining
 
+        in_transit_lost = 0
+        if in_transit:
+            # Reveal today's shocks now: from this point on they are active
+            # (capacity, risk learning) exactly as in the "known" branch.
+            for shock in shocks.get(gun, []):
+                shock_copy = shock.copy()
+                shock_copy['bitis_gunu'] = gun + shock_copy['sure_gun']
+                nw.aktif_soklar.append(shock_copy)
+                todays_shocks.append(shock_copy)
+
+            # Damage the shipments that were already on the road: each one
+            # loses the share of its tons implied by the worst edge hit by a
+            # shock that started today, and the lost tons go back to backlog.
+            for shipment in nw.shipment_log:
+                damage = nw._in_transit_damage(shipment['edges'], todays_shocks)
+                returned = int(shipment['tons'] * damage)
+                if returned > 0:
+                    pair = shipment['pair']
+                    pending_backlog[pair] = pending_backlog.get(pair, 0) + returned
+                    daily_backlog += returned
+                    in_transit_lost += returned
+
         S_global = (0.7 * S_global) + (0.3 * min(daily_backlog / 50000.0, 1.0))
 
         nw.antikirilgan_evrim()
         nw.haftalik_ogrenme(gun)
+
+        if in_transit:
+            nw.shipment_log = None
 
         total_capacity = sum(
             data['kapasite_ton']
@@ -448,12 +535,14 @@ def run_simulation(config, shocks, demand, days=7300, on_day=None):
             "total_capacity": total_capacity,
             "mobilized": mobilized,
             "evolution": evolution,
+            "in_transit_lost": in_transit_lost,
         }
         backlog_series.append(record["backlog"])
         stress_series.append(record["stress"])
         capacity_series.append(record["total_capacity"])
         mobilized_series.append(record["mobilized"])
         evolution_series.append(record["evolution"])
+        in_transit_lost_series.append(record["in_transit_lost"])
 
         if on_day is not None:
             on_day(gun, record, shocks.get(gun, []))
@@ -464,6 +553,7 @@ def run_simulation(config, shocks, demand, days=7300, on_day=None):
         "total_capacity": capacity_series,
         "mobilized": mobilized_series,
         "evolution": evolution_series,
+        "in_transit_lost": in_transit_lost_series,
     }
 
 
@@ -534,13 +624,28 @@ if __name__ == "__main__":
              "interleaved lets all demands compete in chunks "
              "(default: sequential)",
     )
+    parser.add_argument(
+        "--shock-timing",
+        choices=SHOCK_TIMINGS,
+        default="known",
+        help="when a day's shocks are revealed: known before routing, "
+             "in_transit after routing so they hit shipments already on the "
+             "road (default: known)",
+    )
     args = parser.parse_args()
 
     print("[ SİMÜLASYON BAŞLATILIYOR: 20 YIL, GÖLGE İKİZ PROTOKOLÜ ]")
-    print(f"Seed: {args.seed} | Days: {args.days} | Allocation: {args.allocation}")
+    print(
+        f"Seed: {args.seed} | Days: {args.days} | Allocation: {args.allocation} "
+        f"| Shock timing: {args.shock_timing}"
+    )
 
-    baseline_config = replace(BASELINE, allocation=args.allocation)
-    full_config = replace(FULL, allocation=args.allocation)
+    baseline_config = replace(
+        BASELINE, allocation=args.allocation, shock_timing=args.shock_timing
+    )
+    full_config = replace(
+        FULL, allocation=args.allocation, shock_timing=args.shock_timing
+    )
 
     with open('data/nodes.json', 'r', encoding='utf-8') as f:
         nodes = json.load(f)
