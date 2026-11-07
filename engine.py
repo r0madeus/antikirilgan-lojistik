@@ -478,7 +478,8 @@ def veritabani_hazirla():
         gun INTEGER PRIMARY KEY,
         f_kuyruk REAL, a_kuyruk REAL,
         f_stres REAL, a_stres REAL,
-        a_kapasite REAL
+        a_kapasite REAL,
+        a_seferberlik INTEGER
     )''')
     cursor.execute('''CREATE TABLE IF NOT EXISTS events (
         id TEXT,
@@ -497,10 +498,19 @@ def veritabani_hazirla():
     conn.commit()
     return conn
 
-def gunluk_kayit(conn, gun, f_data, a_data, soklar, evrim_raporu, a_kapasite):
+def gunluk_kayit(conn, gun, f_data, a_data, soklar, evrim_raporu, a_kapasite,
+                 mobilized):
     cursor = conn.cursor()
-    cursor.execute("INSERT INTO logs VALUES (?, ?, ?, ?, ?, ?)", 
-                   (gun, f_data['kuyruk'], a_data['kuyruk'], f_data['stres'], a_data['stres'], a_kapasite))
+    cursor.execute(
+        "INSERT INTO logs "
+        "(gun, f_kuyruk, a_kuyruk, f_stres, a_stres, a_kapasite, a_seferberlik) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            gun, f_data['kuyruk'], a_data['kuyruk'], f_data['stres'],
+            a_data['stres'], a_kapasite,
+            1 if mobilized else 0,
+        ),
+    )
     
     for sok in soklar:
         cursor.execute("INSERT OR IGNORE INTO events VALUES (?, ?, ?, ?, ?, ?)",
@@ -562,6 +572,7 @@ if __name__ == "__main__":
             bugunku_soklar,
             full_record["evolution"],
             full_record["total_capacity"],
+            full_record["mobilized"],
         )
 
         if gun % 365 == 0:
@@ -580,8 +591,8 @@ if __name__ == "__main__":
     print("\n" + "="*50)
     print("JÜRİ RAPORU: 20 YILLIK GÖLGE İKİZ TESTİ SONUCU")
     print("="*50)
-    print(f"Geleneksel Ağ Toplam Yığılma : {kuyruk_fragile_toplam:,} Ton")
-    print(f"Antikırılgan Ağ Toplam Yığılma: {kuyruk_anti_toplam:,} Ton")
+    print(f"Geleneksel Ağ Toplam Yığılma : {kuyruk_fragile_toplam:,} ton×gün")
+    print(f"Antikırılgan Ağ Toplam Yığılma: {kuyruk_anti_toplam:,} ton×gün")
     print(f"EVRİMSEL KAZANÇ (AF SKORU)   : %{af_net_kazanc:.2f}")
     print("="*50)
 

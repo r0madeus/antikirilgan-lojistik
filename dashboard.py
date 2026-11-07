@@ -1,7 +1,9 @@
-import streamlit as st
+import os
 import sqlite3
+
 import pandas as pd
 import plotly.graph_objects as go
+import streamlit as st
 
 # --- 1. SAYFA VE VERİ AYARLARI ---
 st.set_page_config(layout="wide", page_title="Lojistik Komuta Merkezi")
@@ -32,6 +34,273 @@ except:
 
 # --- 2. İSKELET VE ZAMAN MAKİNESİ ---
 st.title("Lojistik Komuta Merkezi: Gölge İkiz Testi")
+
+
+def format_tr(sayi):
+    digits = f"{float(sayi):,.0f}"
+    return digits.replace(',', '.')
+
+
+def format_decimal(sayi, decimals=2):
+    """Format a possibly fractional number with Turkish separators."""
+    raw = f"{float(sayi):,.{decimals}f}"
+    if "." in raw:
+        raw = raw.rstrip("0").rstrip(".")
+    # Swap separators so thousands use "." and the decimal part uses ",".
+    return raw.replace(",", "\x00").replace(".", ",").replace("\x00", ".")
+
+
+# Fair benchmark artefacts (written by experiments.py).  Results are always
+# read from the files; no experiment number is hard-coded in this dashboard.
+INTERLEAVED_DIR = "results_interleaved"
+SEQUENTIAL_DIR = "results"
+
+CONFIG_LABELS = {
+    "BASELINE": "Temel ağ",
+    "ROUTING": "Akıllı yönlendirme",
+    "ROUTING_LEARNING": "Yönlendirme + öğrenme",
+    "CAPACITY_ONLY": "Esnek kapasite",
+    "ROUTING_CAPACITY": "Yönlendirme + kapasite",
+    "FULL": "Tam antikırılgan",
+}
+
+
+def config_label(name):
+    """Return the Turkish display label, or the raw name when unknown."""
+    return CONFIG_LABELS.get(name, name)
+
+
+def load_mean_backlog(directory, config="BASELINE"):
+    """Read a config's mean backlog from summary.csv, falling back to runs.csv."""
+    summary_file = os.path.join(directory, "summary.csv")
+    if os.path.isfile(summary_file):
+        frame = pd.read_csv(summary_file)
+        if {"config", "mean_backlog_ton_days"}.issubset(frame.columns):
+            selected = frame[frame["config"] == config]
+            if not selected.empty:
+                return float(selected.iloc[0]["mean_backlog_ton_days"])
+    runs_file = os.path.join(directory, "runs.csv")
+    if os.path.isfile(runs_file):
+        frame = pd.read_csv(runs_file)
+        if {"config", "backlog_ton_days"}.issubset(frame.columns):
+            selected = frame[frame["config"] == config]
+            if not selected.empty:
+                return float(selected["backlog_ton_days"].mean())
+    return None
+
+
+def paired_row(paired_df, reference, config):
+    """Return the paired-comparison row as a dict, or None when absent."""
+    if not {"reference", "config"}.issubset(paired_df.columns):
+        return None
+    selected = paired_df[
+        (paired_df["reference"] == reference) & (paired_df["config"] == config)
+    ]
+    if selected.empty:
+        return None
+    return selected.iloc[0].to_dict()
+
+
+def paired_sentence(row, candidate_label, reference_label, comparison_note=""):
+    """Describe a paired comparison using only numbers from the CSV row."""
+    reduction = float(row["mean_relative_reduction_pct"])
+    low = float(row["ci95_low"])
+    high = float(row["ci95_high"])
+    wins = int(row["wins"])
+    n = int(row["n"])
+    if reduction >= 0:
+        direction = f"ortalama %{reduction:.2f} daha az birikim üretti"
+    else:
+        direction = f"ortalama %{abs(reduction):.2f} daha fazla birikim üretti"
+    return (
+        f"- **{candidate_label}** (referans: {reference_label}) {direction} "
+        f"(GA %{low:.2f} .. %{high:.2f}; {wins}/{n} tohumda daha iyi)."
+        f"{comparison_note}"
+    )
+
+
+def build_component_chart(summary_df):
+    """Bar chart of mean backlog with the CSV's 95% CI as asymmetric error bars."""
+    chart_df = summary_df.dropna(subset=["mean_backlog_ton_days"]).copy()
+    chart_df["display_label"] = chart_df["config"].map(config_label)
+    figure = go.Figure(
+        go.Bar(
+            x=chart_df["display_label"],
+            y=chart_df["mean_backlog_ton_days"],
+            name="Ortalama birikim",
+            marker_color="#00bfff",
+            error_y=dict(
+                type="data",
+                symmetric=False,
+                array=(
+                    chart_df["ci95_high_backlog_ton_days"]
+                    - chart_df["mean_backlog_ton_days"]
+                ).clip(lower=0).tolist(),
+                arrayminus=(
+                    chart_df["mean_backlog_ton_days"]
+                    - chart_df["ci95_low_backlog_ton_days"]
+                ).clip(lower=0).tolist(),
+            ),
+        )
+    )
+    figure.update_layout(
+        title="Yapılandırma başına ortalama birikim (95% GA)",
+        xaxis_title="Yapılandırma",
+        yaxis_title="Ortalama birikim (ton×gün)",
+        height=450,
+        margin=dict(t=60, b=60, l=60, r=20),
+        showlegend=False,
+    )
+    return figure, chart_df
+
+
+def build_paired_table(paired_df):
+    """Display frame for paired.csv; unknown config names stay as they are."""
+    def format_wins(row):
+        return f"{int(row['wins'])}/{int(row['n'])}"
+
+    return pd.DataFrame({
+        "Referans": paired_df["reference"].map(config_label),
+        "Yapılandırma": paired_df["config"].map(config_label),
+        "Ortalama azalma (%)": paired_df[
+            "mean_relative_reduction_pct"
+        ].map(lambda value: f"{value:+.2f}"),
+        "GA %95": paired_df["ci95_low"].map(lambda value: f"{value:+.2f}"),
+        "GB %95": paired_df["ci95_high"].map(lambda value: f"{value:+.2f}"),
+        "Kazanç (tohum)": paired_df.apply(format_wins, axis=1),
+    })
+
+
+def build_conclusion_lines(chart_df, paired_df):
+    """Generate the conclusions strictly from the summary/paired CSV numbers."""
+    lines = []
+    best_row = chart_df.loc[chart_df["mean_backlog_ton_days"].idxmin()]
+    lines.append(
+        f"- En düşük ortalama birikim **{config_label(best_row['config'])}** "
+        f"yapılandırmasında: {format_tr(best_row['mean_backlog_ton_days'])} "
+        f"ton×gün (95% GA "
+        f"{format_tr(best_row['ci95_low_backlog_ton_days'])} .. "
+        f"{format_tr(best_row['ci95_high_backlog_ton_days'])} ton×gün)."
+    )
+    for candidate in ("CAPACITY_ONLY", "FULL"):
+        row = paired_row(paired_df, "BASELINE", candidate)
+        if row is not None:
+            lines.append(
+                paired_sentence(row, config_label(candidate), config_label("BASELINE"))
+            )
+    row = paired_row(paired_df, "CAPACITY_ONLY", "FULL")
+    if row is not None:
+        lines.append(
+            paired_sentence(
+                row,
+                config_label("FULL"),
+                config_label("CAPACITY_ONLY"),
+            )
+        )
+
+    # The sequential run predates the allocation column, so only compare it
+    # when both benchmark directories are actually present.
+    sequential_paired = os.path.join(SEQUENTIAL_DIR, "paired.csv")
+    if os.path.isfile(sequential_paired):
+        interleaved_baseline = load_mean_backlog(INTERLEAVED_DIR)
+        sequential_baseline = load_mean_backlog(SEQUENTIAL_DIR)
+        if interleaved_baseline is not None and sequential_baseline:
+            difference_pct = (
+                (sequential_baseline - interleaved_baseline)
+                / sequential_baseline
+                * 100
+            )
+            lines.append(
+                f"- **Adil tahsisin etkisi:** Temel ağ ortalama birikimi sıralı "
+                f"tahsiste {format_tr(sequential_baseline)} ton×gün, iç içe "
+                f"tahsiste {format_tr(interleaved_baseline)} ton×gün "
+                f"(iç içe tahsis %{difference_pct:.2f} daha az)."
+            )
+    return lines
+
+
+# --- BİLEŞEN ANALİZİ (ADİL TAHSİS) ---
+st.markdown("### Bileşen Analizi (50 tohum × 20 yıl)")
+
+interleaved_summary_path = os.path.join(INTERLEAVED_DIR, "summary.csv")
+interleaved_paired_path = os.path.join(INTERLEAVED_DIR, "paired.csv")
+
+if not (
+    os.path.isfile(interleaved_summary_path)
+    and os.path.isfile(interleaved_paired_path)
+):
+    st.info(
+        "Bileşen analizi sonuçları bulunamadı. Bu bölümü görmek için proje "
+        "kökünde şu komutu çalıştırın: "
+        "`python experiments.py --seeds 50 --allocation interleaved "
+        "--out results_interleaved`"
+    )
+else:
+    try:
+        summary_df = pd.read_csv(interleaved_summary_path)
+        paired_df = pd.read_csv(interleaved_paired_path)
+    except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
+        st.warning(f"Bileşen analizi dosyaları okunamadı: {error}")
+        summary_df = pd.DataFrame()
+        paired_df = pd.DataFrame()
+
+    required_summary = {
+        "config",
+        "mean_backlog_ton_days",
+        "ci95_low_backlog_ton_days",
+        "ci95_high_backlog_ton_days",
+    }
+    required_paired = {
+        "reference",
+        "config",
+        "mean_relative_reduction_pct",
+        "ci95_low",
+        "ci95_high",
+        "wins",
+        "n",
+    }
+    summary_ok = not summary_df.empty and required_summary.issubset(
+        summary_df.columns
+    )
+    paired_ok = not paired_df.empty and required_paired.issubset(
+        paired_df.columns
+    )
+
+    if not summary_ok:
+        st.warning(
+            "results_interleaved/summary.csv beklenen sütunları içermiyor; "
+            "bileşen analizi gösterilemiyor."
+        )
+    else:
+        chart_figure, chart_df = build_component_chart(summary_df)
+        if chart_df.empty:
+            st.warning(
+                "results_interleaved/summary.csv içinde geçerli bir ortalama "
+                "birikim satırı yok; bileşen analizi gösterilemiyor."
+            )
+        else:
+            st.plotly_chart(chart_figure, width="stretch")
+
+            if not paired_ok:
+                st.warning(
+                    "results_interleaved/paired.csv beklenen sütunları "
+                    "içermiyor; eşleştirilmiş karşılaştırmalar gösterilemiyor."
+                )
+            else:
+                st.markdown(
+                    "**Eşleştirilmiş karşılaştırmalar** (pozitif azalma, "
+                    "yapılandırmanın referanstan daha az birikim ürettiği "
+                    "anlamına gelir)"
+                )
+                st.dataframe(
+                    build_paired_table(paired_df),
+                    width="stretch",
+                    hide_index=True,
+                )
+                st.markdown(
+                    "\n".join(build_conclusion_lines(chart_df, paired_df))
+                )
+
 st.markdown("---")
 
 # --- YAN PANEL: JÜRİ RAPORU (SQL AGGREGATION) ---
@@ -40,69 +309,167 @@ kuyruk_f_toplam = totals['f_top']
 kuyruk_a_toplam = totals['a_top']
 af_skoru = ((kuyruk_f_toplam - kuyruk_a_toplam) / kuyruk_f_toplam * 100) if kuyruk_f_toplam > 0 else 0
 
-yari_totals = pd.read_sql('''
-    SELECT 
-        SUM(CASE WHEN gun <= 3650 THEN a_kuyruk ELSE 0 END) as ilk_yari,
-        SUM(CASE WHEN gun > 3650 THEN a_kuyruk ELSE 0 END) as ikinci_yari
-    FROM logs
-''', conn).iloc[0]
-ilk_yari_a = yari_totals['ilk_yari']
-ikinci_yari_a = yari_totals['ikinci_yari']
-ogrenme_skoru = ((ilk_yari_a - ikinci_yari_a) / ilk_yari_a * 100) if ilk_yari_a > 0 else 0
-
 st.sidebar.title("JÜRİ SONUÇ KARNESİ")
 st.sidebar.markdown("---")
 st.sidebar.markdown("### 1. Kıyaslama Skoru (A/B Testi)")
-st.sidebar.metric("Geleneksel Ağ (Toplam Hasar)", f"{kuyruk_f_toplam:,.0f} Ton")
-st.sidebar.metric("Antikırılgan Ağ (Toplam Hasar)", f"{kuyruk_a_toplam:,.0f} Ton")
-st.sidebar.metric("AĞLAR ARASI KAZANÇ (Avantaj)", f"%{af_skoru:.2f}", delta=f"{kuyruk_f_toplam - kuyruk_a_toplam:,.0f} Ton Avantaj", delta_color="normal")
+st.sidebar.metric(
+    "Geleneksel Ağ (Toplam Birikim)",
+    f"{format_tr(kuyruk_f_toplam)} ton×gün",
+    help="Günlük birikimlerin tüm günler boyunca toplamı; birim ton×gün.",
+)
+st.sidebar.metric(
+    "Antikırılgan Ağ (Toplam Birikim)",
+    f"{format_tr(kuyruk_a_toplam)} ton×gün",
+    help="Günlük birikimlerin tüm günler boyunca toplamı; birim ton×gün.",
+)
+st.sidebar.metric(
+    "AĞLAR ARASI KAZANÇ (Avantaj)",
+    f"%{af_skoru:.2f}",
+    delta=f"{format_tr(kuyruk_f_toplam - kuyruk_a_toplam)} ton×gün Avantaj",
+    delta_color="normal",
+)
+st.sidebar.markdown("---")
 
-st.sidebar.markdown("---")
-st.sidebar.markdown("### 2. Evrimsel Öğrenme Skoru")
-st.sidebar.markdown("*(Antikırılgan ağın ilk 10 yılına göre son 10 yılındaki gelişimi, şokları öğrenmesi)*")
-st.sidebar.metric("İlk 10 Yıl Hasarı (Acemilik)", f"{ilk_yari_a:,.0f} Ton")
-st.sidebar.metric("Son 10 Yıl Hasarı (Ustalık)", f"{ikinci_yari_a:,.0f} Ton")
-st.sidebar.metric("KENDİNE GÖRE KAZANÇ", f"%{ogrenme_skoru:.2f}", delta=f"%{ogrenme_skoru:.2f} Daha Etkili Şok Emici", delta_color="normal" if ogrenme_skoru > 0 else "inverse")
-st.sidebar.markdown("---")
+# --- MALİYET VARSAYIMLARI (EDITABLE) ---
+st.sidebar.markdown("### Maliyet varsayımları")
+penalty_cost_per_ton_day = st.sidebar.number_input(
+    "Ceza ($ / ton×gün)",
+    min_value=0.0,
+    value=120.0,
+    step=10.0,
+    help="Birikimde bekleyen her ton×gün için ödenen ceza.",
+)
+capacity_build_cost_per_ton = st.sidebar.number_input(
+    "Kapasite inşa maliyeti ($ / kalıcı ton)",
+    min_value=0.0,
+    value=4500.0,
+    step=100.0,
+    help="Kalıcı kapasitenin her tonu için bir kerelik CapEx.",
+)
+mobilization_cost_per_ton = st.sidebar.number_input(
+    "Seferberlik maliyeti ($ / ek günlük ton)",
+    min_value=0.0,
+    value=15.0,
+    step=1.0,
+    help=(
+        "Seferberlik günü başına ek kapasitenin tonu başına maliyet. "
+        "Üst sınır: ek kapasite = 0.5 × 1.15 × o günün a_kapasite değeri."
+    ),
+)
 
 nodes_meta, edges_meta = load_graph_structure()
 
-def finansal_analiz_yap(f_toplam, a_toplam, db_conn):
-    BIRIM_CEZA_MALIYETI = 120    # Ton başına günlük gecikme cezası ($)
-    BIRIM_INSAAT_MALIYETI = 4500 # Kapasite artırma maliyeti ($/Ton)
 
-    kurtarilan_tonaj = f_toplam - a_toplam
-    brut_tasarruf = kurtarilan_tonaj * BIRIM_CEZA_MALIYETI
+def finansal_analiz_yap(f_toplam, a_toplam, db_conn, penalty_cost,
+                        build_cost, mobilization_cost):
+    saved_ton_days = f_toplam - a_toplam
+    brut_tasarruf = saved_ton_days * penalty_cost
 
     df_kapasite = pd.read_sql("SELECT a_kapasite FROM logs", db_conn)
-    
+
     if not df_kapasite.empty and 'a_kapasite' in df_kapasite.columns:
-        baslangic_kap = df_kapasite['a_kapasite'].iloc[0]
+        # Measure growth against the nominal capacity in data/edges.json; the
+        # first logged day may already include growth.
+        baslangic_kap = sum(e['kapasite_ton'] for e in edges_meta)
         max_kap = df_kapasite['a_kapasite'].max()
-        toplam_yatirim = (max_kap - baslangic_kap) * BIRIM_INSAAT_MALIYETI
+        toplam_yatirim = (max_kap - baslangic_kap) * build_cost
     else:
         toplam_yatirim = 0
-        
-    net_kazanc = brut_tasarruf - toplam_yatirim
-    return brut_tasarruf, toplam_yatirim, net_kazanc
 
-brut, yatirim, net = finansal_analiz_yap(kuyruk_f_toplam, kuyruk_a_toplam, conn)
+    # Older databases were written before the a_seferberlik column existed;
+    # they simply have no mobilization record, so the cost defaults to zero.
+    columns = [
+        row[1] for row in db_conn.execute("PRAGMA table_info(logs)").fetchall()
+    ]
+    if 'a_seferberlik' in columns:
+        df_seferberlik = pd.read_sql(
+            "SELECT a_kapasite FROM logs WHERE a_seferberlik = 1", db_conn
+        )
+        # Upper bound: 0.5 * 1.15 * total capacity on every mobilized day.
+        mobilization_extra_tons = (
+            0.5 * 1.15 * df_seferberlik['a_kapasite']
+        ).sum()
+        mobilization_cost_total = (
+            float(mobilization_extra_tons) * mobilization_cost
+        )
+        has_mobilization_data = True
+    else:
+        mobilization_cost_total = 0.0
+        has_mobilization_data = False
 
-def format_tr(sayi):
-    return f"{int(sayi):,}".replace(',', '.')
+    total_cost = toplam_yatirim + mobilization_cost_total
+    net_kazanc = brut_tasarruf - total_cost
+    roi = (net_kazanc / total_cost * 100) if total_cost > 0 else 0.0
+    return (
+        brut_tasarruf,
+        toplam_yatirim,
+        mobilization_cost_total,
+        net_kazanc,
+        roi,
+        has_mobilization_data,
+    )
+
+
+(
+    brut,
+    yatirim,
+    mobilization_cost_total,
+    net,
+    roi_yuzdesi,
+    has_mobilization_data,
+) = finansal_analiz_yap(
+    kuyruk_f_toplam,
+    kuyruk_a_toplam,
+    conn,
+    penalty_cost_per_ton_day,
+    capacity_build_cost_per_ton,
+    mobilization_cost_per_ton,
+)
+
+if not has_mobilization_data:
+    st.warning(
+        "Veritabanında 'a_seferberlik' sütunu yok (eski veritabanı). "
+        "Seferberlik maliyeti 0 varsayıldı; güncel sonuçlar için "
+        "engine.py ile veritabanını yeniden oluşturun."
+    )
 
 st.markdown("### 20 Yıllık Stratejik ROI Raporu")
+st.caption(
+    "Varsayımlar: ceza {ceza} $/ton×gün, kapasite inşası {insaat} $/kalıcı ton, "
+    "seferberlik {seferberlik} $/ek günlük ton. Toplam maliyet = CapEx + "
+    "seferberlik maliyeti.".format(
+        ceza=format_decimal(penalty_cost_per_ton_day),
+        insaat=format_decimal(capacity_build_cost_per_ton),
+        seferberlik=format_decimal(mobilization_cost_per_ton),
+    )
+)
 f1, f2, f3 = st.columns(3)
 
-f1.metric("Toplam Risk Tasarrufu", f"${format_tr(brut)}", help="Kuyrukta beklemeyen yükün kurtardığı ceza bedeli.")
-f2.metric("Altyapı Yatırım (CapEx)", f"${format_tr(yatirim)}", help="Kriz anlarında artırılan kalıcı kapasite maliyeti.")
-
-roi_yuzdesi = (net / yatirim) * 100 if yatirim > 0 else 0
+f1.metric(
+    "Brüt Tasarruf",
+    f"${format_tr(brut)}",
+    help="Kurtarılan ton×gün başına ceza bedeli.",
+)
+f2.metric(
+    "Altyapı Yatırım (CapEx)",
+    f"${format_tr(yatirim)}",
+    help="Kalıcı kapasite artışının maliyeti.",
+)
 f3.metric(
-    "NET EKONOMİK KAZANÇ", 
-    f"${format_tr(net)}", 
-    delta=f"↑ %{format_tr(roi_yuzdesi)} ROI", 
-    delta_color="normal"
+    "Seferberlik Maliyeti",
+    f"${format_tr(mobilization_cost_total)}",
+    help="Seferberlik günlerindeki ek kapasitenin üst sınır maliyeti.",
+)
+f4, f5 = st.columns(2)
+f4.metric(
+    "NET EKONOMİK KAZANÇ",
+    f"${format_tr(net)}",
+    help="Brüt tasarruf eksi toplam maliyet (CapEx + seferberlik).",
+)
+f5.metric(
+    "ROI",
+    f"%{roi_yuzdesi:.2f}",
+    help="Net kazanç / toplam maliyet.",
 )
 st.markdown("---")
 
@@ -113,7 +480,12 @@ secilen_gun = int(st.slider("Zaman Çizelgesi (Gün)", min_value=1, max_value=in
 st.subheader(f"Simülasyon Günü: {secilen_gun}")
 
 gunluk_log = pd.read_sql("SELECT * FROM logs WHERE gun = ?", conn, params=(secilen_gun,)).iloc[0]
-aktif_soklar = pd.read_sql("SELECT * FROM events WHERE gun <= ? AND (gun + sure) >= ?", conn, params=(secilen_gun, secilen_gun))
+# A shock with start gun g and duration sure is active while g <= d < g + sure.
+aktif_soklar = pd.read_sql(
+    "SELECT * FROM events WHERE gun <= ? AND (gun + sure) > ?",
+    conn,
+    params=(secilen_gun, secilen_gun),
+)
 evrim_verisi = pd.read_sql("SELECT * FROM evrim WHERE gun = ?", conn, params=(secilen_gun,))
 
 # Aktif Şok Uyarı Sistemi
@@ -138,7 +510,12 @@ with col2:
     st.success("Antikırılgan Ağ (J-Skoru + Hafıza + Evrim)")
     a_kuyruk = gunluk_log["a_kuyruk"]
     a_stres = gunluk_log["a_stres"]
-    st.metric("Bekleyen Yük (Kuyruk)", f"{a_kuyruk:,.0f} Ton", delta=f"{k_kuyruk - a_kuyruk:,.0f} Ton Kurtarıldı", delta_color="normal")
+    st.metric(
+        "Bekleyen Yük (Kuyruk)",
+        f"{a_kuyruk:,.0f} Ton",
+        delta=f"{k_kuyruk - a_kuyruk:,.0f} Ton Kurtarıldı",
+        delta_color="normal",
+    )
     st.progress(min(max(a_stres, 0.0), 1.0), text=f"Sistem Stresi: %{a_stres*100:.1f}")
 
 # Evrim Raporu
@@ -295,7 +672,3 @@ with grafik_kolon1:
 with grafik_kolon2:
     st.markdown("**Sistem Stres İndeksi (0.0 - 1.0) - Tansiyon Haritası**")
     st.line_chart(downsampled_df[["Geleneksel Stres", "Antikırılgan Stres"]], color=["#ff4b4b", "#00cc66"])
-
-st.markdown("---")
-st.markdown("**Tam Spektrum Günlük Yığılma Verisi (Sansürsüz Şok Tablosu)**")
-st.line_chart(downsampled_df[["Geleneksel Ağ (Ton)", "Antikırılgan Ağ (Ton)"]], color=["#ff4b4b", "#00cc66"])
