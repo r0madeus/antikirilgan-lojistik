@@ -102,18 +102,28 @@ def _mean_ci(values):
 
 
 def _run_job(job):
-    """Run one (seed, config) simulation and return its metrics row.
+    """Run one (seed, config, days, scenario) simulation and return its row.
 
-    This is a top-level function so that Windows' spawn start method can
-    import and call it in a child process.
+    ``scenario`` is a dict with the optional input-scale keys
+    ``rate_scale``, ``duration_scale`` and ``demand_scale`` (all default
+    1.0).  An empty dict therefore reproduces the historical behaviour
+    exactly.  This is a top-level function so that Windows' spawn start
+    method can import and call it in a child process.
     """
-    seed, config, days = job
+    seed, config, days, scenario = job
     node_ids, demand_model, base_total = _load_worker_data()
 
+    rate_scale = scenario.get("rate_scale", 1.0)
+    duration_scale = scenario.get("duration_scale", 1.0)
+    demand_scale = scenario.get("demand_scale", 1.0)
+
     # Each job regenerates the inputs from the seed so every config with the
-    # same seed sees exactly the same shocks and demand.
-    shocks = generate_shocks(seed, days, node_ids)
-    demand = generate_demand(seed, days, demand_model)
+    # same seed and scenario sees exactly the same shocks and demand.
+    shocks = generate_shocks(
+        seed, days, node_ids,
+        rate_scale=rate_scale, duration_scale=duration_scale,
+    )
+    demand = generate_demand(seed, days, demand_model, scale=demand_scale)
     result = run_simulation(config, shocks, demand, days=days)
 
     backlog = result["backlog"]
@@ -126,20 +136,26 @@ def _run_job(job):
     mobilized_days = sum(1 for flag in mobilized if flag)
 
     # On mobilized days the engine allocates
-    # kapasite_ton * 1.15 * 1.5 * (1 - shock_reduction) per edge.  Compared
-    # with the 1.0 factor, the released extra capacity is
-    # 0.5 * 1.15 * kapasite_ton * (1 - shock_reduction) per edge, i.e.
-    # 0.5 * 1.15 * total_capacity * (1 - shock_reduction) over the network.
-    # Ignoring the (1 - shock_reduction) term yields the upper bound of the
-    # extra capacity the 1.5x mobilization factor released on that day; the
-    # engine-reported total_capacity is used as specified.
+    # kapasite_ton * 1.15 * mobilization_factor * (1 - shock_reduction) per
+    # edge.  Compared with the 1.0 factor, the released extra capacity is
+    # (mobilization_factor - 1) * 1.15 * kapasite_ton * (1 - shock_reduction)
+    # per edge, i.e. (mobilization_factor - 1) * 1.15 * total_capacity times
+    # (1 - shock_reduction) over the network.  Ignoring the
+    # (1 - shock_reduction) term yields the upper bound of the extra capacity
+    # the factor released on that day; the engine-reported total_capacity is
+    # used as specified.
+    extra_factor = config.mobilization_factor - 1.0
     mobilization_extra_ton_days = sum(
-        0.5 * 1.15 * cap for cap, flag in zip(capacity, mobilized) if flag
+        extra_factor * 1.15 * cap
+        for cap, flag in zip(capacity, mobilized)
+        if flag
     )
 
     return {
         "seed": seed,
         "config": config.name,
+        # Scenario label used by sensitivity.py; empty for the normal CLI.
+        "scenario": scenario.get("name", ""),
         "allocation": config.allocation,
         "shock_timing": config.shock_timing,
         "backlog_ton_days": backlog_ton_days,
@@ -210,10 +226,10 @@ def _format_runs_rows(rows):
     return formatted
 
 
-def _summarise(rows):
+def _summarise(rows, configs=CONFIGS):
     """Aggregate per-run rows into one summary row per config."""
     summary = []
-    for config in CONFIGS:
+    for config in configs:
         selected = [row for row in rows if row["config"] == config.name]
         backlog_values = [row["backlog_ton_days"] for row in selected]
         extra_values = [row["extra_capacity_ton_days"] for row in selected]
@@ -241,24 +257,37 @@ def _summarise(rows):
     return summary
 
 
-def _paired_comparisons(rows_by_key, seeds):
-    """Per-seed relative reductions, then mean/CI and win counts."""
+def _config_name(config_or_name):
+    """Return a config name whether given a SimConfig or a plain string."""
+    return getattr(config_or_name, "name", config_or_name)
+
+
+def _paired_comparisons(rows, pairs=PAIRS):
+    """Per-seed relative reductions, then mean/CI and win counts.
+
+    ``rows`` is a list of run rows as returned by ``_run_job``; every row of
+    a comparison set shares the same allocation/shock-timing modes, so the
+    first one labels the results.  ``pairs`` holds ``(reference, candidate)``
+    entries, either SimConfig presets or plain config names.
+    """
     comparisons = []
-    # Every row of a run shares the same allocation and shock-timing modes,
-    # so the first one is enough to label the comparisons.
-    allocation = (
-        next(iter(rows_by_key.values()))["allocation"] if rows_by_key else ""
-    )
-    shock_timing = (
-        next(iter(rows_by_key.values()))["shock_timing"] if rows_by_key else ""
-    )
-    for reference, candidate in PAIRS:
+    rows_by_key = {(row["seed"], row["config"]): row for row in rows}
+    seeds = sorted({row["seed"] for row in rows})
+    allocation = rows[0]["allocation"] if rows else ""
+    shock_timing = rows[0]["shock_timing"] if rows else ""
+    for reference, candidate in pairs:
+        reference_name = _config_name(reference)
+        candidate_name = _config_name(candidate)
         relative = []
         wins = 0
         n_total = len(seeds)
         for seed in seeds:
-            ref_backlog = rows_by_key[(seed, reference.name)]["backlog_ton_days"]
-            cfg_backlog = rows_by_key[(seed, candidate.name)]["backlog_ton_days"]
+            ref_row = rows_by_key.get((seed, reference_name))
+            cfg_row = rows_by_key.get((seed, candidate_name))
+            if ref_row is None or cfg_row is None:
+                continue
+            ref_backlog = ref_row["backlog_ton_days"]
+            cfg_backlog = cfg_row["backlog_ton_days"]
             # Wins are counted over all seeds; a seed with a zero reference
             # can never be a win because a backlog cannot be negative.
             if cfg_backlog < ref_backlog:
@@ -271,8 +300,8 @@ def _paired_comparisons(rows_by_key, seeds):
 
         mean, low, high = _mean_ci(relative)
         comparisons.append({
-            "reference": reference.name,
-            "config": candidate.name,
+            "reference": reference_name,
+            "config": candidate_name,
             "allocation": allocation,
             "shock_timing": shock_timing,
             "n": n_total,
@@ -385,7 +414,9 @@ def main(argv=None):
         )
         for config in CONFIGS
     ]
-    tasks = [(seed, config, args.days) for seed in seeds for config in configs]
+    tasks = [
+        (seed, config, args.days, {}) for seed in seeds for config in configs
+    ]
     total = len(tasks)
 
     print(f"Configs: {', '.join(config.name for config in configs)}")
@@ -417,8 +448,6 @@ def main(argv=None):
     # Keep output deterministic regardless of completion order.
     config_order = {config.name: index for index, config in enumerate(CONFIGS)}
     rows.sort(key=lambda row: (row["seed"], config_order[row["config"]]))
-    rows_by_key = {(row["seed"], row["config"]): row for row in rows}
-
     os.makedirs(args.out, exist_ok=True)
 
     runs_path = os.path.join(args.out, "runs.csv")
@@ -451,7 +480,7 @@ def main(argv=None):
         for row in summary
     ])
 
-    comparisons = _paired_comparisons(rows_by_key, seeds)
+    comparisons = _paired_comparisons(rows)
     paired_path = os.path.join(args.out, "paired.csv")
     _write_csv(paired_path, list(comparisons[0].keys()), [
         {key: (f"{value:.6f}" if isinstance(value, float) else value)

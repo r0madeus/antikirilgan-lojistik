@@ -37,6 +37,14 @@ class SimConfig:
     # Whether the day's shocks are known before freight is routed ("known",
     # original behaviour) or revealed only after routing ("in_transit").
     shock_timing: str = "known"
+    # Multiplier applied to edge capacity when mobilization triggers (only
+    # used when ``mobilization`` is on).  The default matches the historical
+    # hard-coded 1.5.
+    mobilization_factor: float = 1.5
+    # Per-day growth factor antikirilgan_evrim applies to busy edges (only
+    # used when ``capacity_growth`` is on).  The default matches the
+    # historical hard-coded 1.02.
+    growth_rate: float = 1.02
 
     def __post_init__(self):
         if self.allocation not in ALLOCATION_MODES:
@@ -77,9 +85,15 @@ FULL = SimConfig(
 
 
 class ExtremeChaosEngine:
-    def __init__(self, rng):
+    def __init__(self, rng, rate_scale=1.0, duration_scale=1.0):
         # Şehir bazlı risk matrisi (0.0 - 1.0)
         self.rng = rng
+        # Sensitivity knobs: ``rate_scale`` multiplies every shock probability
+        # threshold, ``duration_scale`` stretches/compresses every shock
+        # duration.  Both default to 1.0, which leaves every random draw and
+        # result byte-identical to the historical behaviour.
+        self.rate_scale = rate_scale
+        self.duration_scale = duration_scale
         self.risk_profilleri = {
             "Mersin":        {"kar": 0.0, "sel": 0.8, "yangın": 0.9, "deprem": 0.2},
             "İskenderun":    {"kar": 0.01, "sel": 0.7, "yangın": 0.6, "deprem": 0.6},
@@ -89,6 +103,27 @@ class ExtremeChaosEngine:
             "Kayseri":       {"kar": 0.9, "sel": 0.1, "yangın": 0.1, "deprem": 0.3},
             "Konya":         {"kar": 0.8, "sel": 0.1, "yangın": 0.1, "deprem": 0.1}
         }
+
+    def _scale_threshold(self, threshold):
+        """Scale a shock probability threshold by ``rate_scale``, capped at 1.
+
+        With the default ``rate_scale`` of 1.0 the value is returned unchanged
+        so the random draws stay bit-for-bit identical.
+        """
+        if self.rate_scale == 1.0:
+            return threshold
+        return min(1.0, threshold * self.rate_scale)
+
+    def _scale_duration(self, duration):
+        """Scale a shock duration by ``duration_scale``.
+
+        The underlying ``rng.randint`` call is made by the caller with the same
+        arguments as before; only its result is adjusted, and only when the
+        scale differs from 1.0 (so the default path is exact).
+        """
+        if self.duration_scale == 1.0:
+            return duration
+        return max(1, int(round(duration * self.duration_scale)))
 
     def bugun_ne_oldu(self, gun, aktif_dugumler):
         yeni_soklar = []
@@ -100,16 +135,16 @@ class ExtremeChaosEngine:
             profil = self.risk_profilleri.get(sehir, {"kar": 0.1, "sel": 0.1, "yangın": 0.1, "deprem": 0.1})
             
             # KIŞ: Kar ve Don (Maraş/Kayseri/Konya ağırlıklı)
-            if mevsim == "KIŞ" and self.rng.random() < (profil["kar"] * 0.02):
-                yeni_soklar.append(self._sok_ureteci(gun, "KAR", sehir, self.rng.randint(3, 7), "kapasite_yari_yariya"))
+            if mevsim == "KIŞ" and self.rng.random() < self._scale_threshold(profil["kar"] * 0.02):
+                yeni_soklar.append(self._sok_ureteci(gun, "KAR", sehir, self._scale_duration(self.rng.randint(3, 7)), "kapasite_yari_yariya"))
             
             # YAZ: Yangın ve Aşırı Isı (Mersin/Adana ağırlıklı)
-            if mevsim == "YAZ" and self.rng.random() < (profil["yangın"] * 0.015):
-                yeni_soklar.append(self._sok_ureteci(gun, "YANGIN", sehir, self.rng.randint(2, 5), "kapasite_yari_yariya"))
+            if mevsim == "YAZ" and self.rng.random() < self._scale_threshold(profil["yangın"] * 0.015):
+                yeni_soklar.append(self._sok_ureteci(gun, "YANGIN", sehir, self._scale_duration(self.rng.randint(2, 5)), "kapasite_yari_yariya"))
 
             # BAHAR: Sel ve Su Taşkını (Mersin/İskenderun/Adana ağırlıklı)
-            if mevsim == "BAHAR" and self.rng.random() < (profil["sel"] * 0.02):
-                yeni_soklar.append(self._sok_ureteci(gun, "SEL", sehir, self.rng.randint(1, 4), "kapanma"))
+            if mevsim == "BAHAR" and self.rng.random() < self._scale_threshold(profil["sel"] * 0.02):
+                yeni_soklar.append(self._sok_ureteci(gun, "SEL", sehir, self._scale_duration(self.rng.randint(1, 4)), "kapanma"))
 
         # 2. SİSMİK ŞOKLAR (Maraş 2 Yıl Döngüsü)
         # Maraş için her 730 günde bir risk %90'a çıkar
@@ -118,11 +153,11 @@ class ExtremeChaosEngine:
             base_deprem_riski = 0.0005 # Genel düşük ihtimal
             
             if sehir == "Kahramanmaraş" and (gun % 730 == 0):
-                if self.rng.random() < 0.9: # Periyodik büyük deprem
-                    yeni_soklar.append(self._sok_ureteci(gun, "DEPREM-MAJOR", sehir, self.rng.randint(30, 60), "kapanma"))
+                if self.rng.random() < self._scale_threshold(0.9): # Periyodik büyük deprem
+                    yeni_soklar.append(self._sok_ureteci(gun, "DEPREM-MAJOR", sehir, self._scale_duration(self.rng.randint(30, 60)), "kapanma"))
             
-            elif self.rng.random() < (base_deprem_riski * profil.get("deprem", 0.1)):
-                yeni_soklar.append(self._sok_ureteci(gun, "DEPREM-MINOR", sehir, self.rng.randint(10, 20), "kapanma"))
+            elif self.rng.random() < self._scale_threshold(base_deprem_riski * profil.get("deprem", 0.1)):
+                yeni_soklar.append(self._sok_ureteci(gun, "DEPREM-MINOR", sehir, self._scale_duration(self.rng.randint(10, 20)), "kapanma"))
 
         return yeni_soklar
 
@@ -141,14 +176,20 @@ class ExtremeChaosEngine:
         }
 
 
-def generate_shocks(seed, days, nodes):
+def generate_shocks(seed, days, nodes, rate_scale=1.0, duration_scale=1.0):
     """Pre-generate all shocks for a seed, independent of any network state.
 
     ``nodes`` may be an iterable of node ids or node dictionaries (as loaded
     from data/nodes.json).
+
+    ``rate_scale`` multiplies every shock probability threshold and
+    ``duration_scale`` scales every shock duration.  Both default to 1.0,
+    which reproduces the historical draws exactly.
     """
     rng = random.Random(seed)
-    chaos_engine = ExtremeChaosEngine(rng)
+    chaos_engine = ExtremeChaosEngine(
+        rng, rate_scale=rate_scale, duration_scale=duration_scale
+    )
     city_ids = [node["id"] if isinstance(node, dict) else node for node in nodes]
     return {
         day: chaos_engine.bugun_ne_oldu(day, city_ids)
@@ -156,8 +197,13 @@ def generate_shocks(seed, days, nodes):
     }
 
 
-def generate_demand(seed, days, demand_model):
-    """Pre-generate all demand entries for a seed using a separate RNG stream."""
+def generate_demand(seed, days, demand_model, scale=1.0):
+    """Pre-generate all demand entries for a seed using a separate RNG stream.
+
+    ``scale`` multiplies every demand amount before it is truncated to an
+    integer.  The random draws themselves are unchanged, so ``scale=1.0``
+    (the default) reproduces the historical demand exactly.
+    """
     rng = random.Random(seed + 1)
     daily_demand = {}
     for day in range(1, days + 1):
@@ -167,7 +213,7 @@ def generate_demand(seed, days, demand_model):
         for base in demand_model["baz_talepler"]:
             # Talep gürültüsü
             noise = rng.uniform(0.95, 1.10)  # +/- %5 ile %10 arası organik nabız
-            amount = int(base["miktar"] * season_factor * noise)
+            amount = int(base["miktar"] * season_factor * noise * scale)
             entries.append({
                 "kaynak": base["kaynak"],
                 "hedef": base["hedef"],
@@ -222,7 +268,11 @@ class LogisticsNetwork:
         return 0.0
 
     def gunluk_kapasiteleri_sifirla(self, S_global=0.1):
-        seferberlik = 1.5 if (self.config.mobilization and S_global > 0.7) else 1.0
+        seferberlik = (
+            self.config.mobilization_factor
+            if (self.config.mobilization and S_global > 0.7)
+            else 1.0
+        )
 
         for u, v, key, data in self.graph.edges(keys=True, data=True):
             daralma = 0
@@ -370,7 +420,9 @@ class LogisticsNetwork:
             
             if doluluk > 0.85 and data['mevcut_kapasite'] > 0:
                 if data['kapasite_ton'] < (data['baz_kapasite'] * 3.0):
-                    data['kapasite_ton'] = int(data['kapasite_ton'] * 1.02)
+                    data['kapasite_ton'] = int(
+                        data['kapasite_ton'] * self.config.growth_rate
+                    )
             elif doluluk < 0.40:
                 if data['kapasite_ton'] > data['baz_kapasite']:
                     data['kapasite_ton'] = int(data['kapasite_ton'] * 0.995)
