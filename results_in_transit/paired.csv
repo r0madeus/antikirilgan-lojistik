@@ -1,0 +1,9 @@
+reference,config,allocation,shock_timing,n,n_compared,n_skipped_zero_ref,mean_relative_reduction_pct,ci95_low,ci95_high,wins
+BASELINE,ROUTING,interleaved,in_transit,50,50,0,-0.001359,-0.009782,0.007064,22
+BASELINE,ROUTING_LEARNING,interleaved,in_transit,50,50,0,-1.107042,-1.340006,-0.874078,0
+BASELINE,CAPACITY_ONLY,interleaved,in_transit,50,50,0,21.099095,20.417163,21.781027,50
+BASELINE,FULL,interleaved,in_transit,50,50,0,22.800375,22.083283,23.517466,50
+ROUTING,ROUTING_LEARNING,interleaved,in_transit,50,50,0,-1.105670,-1.338561,-0.872779,0
+CAPACITY_ONLY,FULL,interleaved,in_transit,50,50,0,2.159735,1.925776,2.393694,50
+CAPACITY_ONLY,ROUTING_CAPACITY,interleaved,in_transit,50,50,0,2.338845,2.092094,2.585596,50
+ROUTING_CAPACITY,FULL,interleaved,in_transit,50,50,0,-0.184695,-0.301154,-0.068236,16

@@ -50,10 +50,51 @@ def format_decimal(sayi, decimals=2):
     return raw.replace(",", "\x00").replace(".", ",").replace("\x00", ".")
 
 
-# Fair benchmark artefacts (written by experiments.py).  Results are always
-# read from the files; no experiment number is hard-coded in this dashboard.
+# Benchmark artefacts (written by experiments.py).  Results are always read
+# from the files; no experiment number is hard-coded in this dashboard.
+# FINAL_RESULTS_DIR: interleaved allocation + in-transit shocks (final model).
+FINAL_RESULTS_DIR = "results_in_transit"
+# INTERLEAVED_DIR: interleaved allocation with shocks known in advance.
 INTERLEAVED_DIR = "results_interleaved"
+# SEQUENTIAL_DIR: old sequential allocation variant.
 SEQUENTIAL_DIR = "results"
+
+# Sensitivity artefacts (written by sensitivity.py).
+SENSITIVITY_DIR = "results_sensitivity"
+
+SENSITIVITY_SCENARIO_ORDER = (
+    "base",
+    "shocks_x0.5",
+    "shocks_x1.5",
+    "shocks_x2",
+    "duration_x0.5",
+    "duration_x1.5",
+    "demand_x0.8",
+    "demand_x1.2",
+    "mobilization_1.25",
+    "growth_1.01",
+)
+
+SENSITIVITY_SCENARIO_LABELS = {
+    "base": "Temel senaryo",
+    "shocks_x0.5": "Şok sıklığı ×0,5",
+    "shocks_x1.5": "Şok sıklığı ×1,5",
+    "shocks_x2": "Şok sıklığı ×2",
+    "duration_x0.5": "Şok süresi ×0,5",
+    "duration_x1.5": "Şok süresi ×1,5",
+    "demand_x0.8": "Talep ×0,8",
+    "demand_x1.2": "Talep ×1,2",
+    "mobilization_1.25": "Seferberlik ×1,25",
+    "growth_1.01": "Büyüme %1",
+}
+
+# (reference config, candidate config, Turkish column label)
+SENSITIVITY_PAIRS = (
+    ("BASELINE", "CAPACITY_ONLY", "Esnek kapasite etkisi"),
+    ("CAPACITY_ONLY", "ROUTING_CAPACITY", "Yönlendirme katkısı"),
+    ("ROUTING_CAPACITY", "FULL", "Öğrenme katkısı"),
+    ("ROUTING", "ROUTING_LEARNING", "Öğrenme (kapasitesiz)"),
+)
 
 CONFIG_LABELS = {
     "BASELINE": "Temel ağ",
@@ -197,14 +238,28 @@ def build_conclusion_lines(chart_df, paired_df):
                 config_label("CAPACITY_ONLY"),
             )
         )
+    # What risk learning adds on top of routing + capacity.
+    row = paired_row(paired_df, "ROUTING_CAPACITY", "FULL")
+    if row is not None:
+        sentence = paired_sentence(
+            row, config_label("FULL"), config_label("ROUTING_CAPACITY")
+        )
+        lines.append(
+            "- **Risk öğrenmesinin katkısı:** " + sentence.removeprefix("- ")
+        )
 
     # The sequential run predates the allocation column, so only compare it
     # when both benchmark directories are actually present.
-    sequential_paired = os.path.join(SEQUENTIAL_DIR, "paired.csv")
-    if os.path.isfile(sequential_paired):
-        interleaved_baseline = load_mean_backlog(INTERLEAVED_DIR)
+    sequential_summary = os.path.join(SEQUENTIAL_DIR, "summary.csv")
+    interleaved_summary = os.path.join(INTERLEAVED_DIR, "summary.csv")
+    if os.path.isfile(sequential_summary) and os.path.isfile(interleaved_summary):
         sequential_baseline = load_mean_backlog(SEQUENTIAL_DIR)
-        if interleaved_baseline is not None and sequential_baseline:
+        interleaved_baseline = load_mean_backlog(INTERLEAVED_DIR)
+        if (
+            sequential_baseline is not None
+            and sequential_baseline > 0
+            and interleaved_baseline is not None
+        ):
             difference_pct = (
                 (sequential_baseline - interleaved_baseline)
                 / sequential_baseline
@@ -222,23 +277,23 @@ def build_conclusion_lines(chart_df, paired_df):
 # --- BİLEŞEN ANALİZİ (ADİL TAHSİS) ---
 st.markdown("### Bileşen Analizi (50 tohum × 20 yıl)")
 
-interleaved_summary_path = os.path.join(INTERLEAVED_DIR, "summary.csv")
-interleaved_paired_path = os.path.join(INTERLEAVED_DIR, "paired.csv")
+final_summary_path = os.path.join(FINAL_RESULTS_DIR, "summary.csv")
+final_paired_path = os.path.join(FINAL_RESULTS_DIR, "paired.csv")
 
 if not (
-    os.path.isfile(interleaved_summary_path)
-    and os.path.isfile(interleaved_paired_path)
+    os.path.isfile(final_summary_path)
+    and os.path.isfile(final_paired_path)
 ):
     st.info(
         "Bileşen analizi sonuçları bulunamadı. Bu bölümü görmek için proje "
         "kökünde şu komutu çalıştırın: "
         "`python experiments.py --seeds 50 --allocation interleaved "
-        "--out results_interleaved`"
+        "--shock-timing in_transit --out results_in_transit`"
     )
 else:
     try:
-        summary_df = pd.read_csv(interleaved_summary_path)
-        paired_df = pd.read_csv(interleaved_paired_path)
+        summary_df = pd.read_csv(final_summary_path)
+        paired_df = pd.read_csv(final_paired_path)
     except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
         st.warning(f"Bileşen analizi dosyaları okunamadı: {error}")
         summary_df = pd.DataFrame()
@@ -268,14 +323,14 @@ else:
 
     if not summary_ok:
         st.warning(
-            "results_interleaved/summary.csv beklenen sütunları içermiyor; "
+            "results_in_transit/summary.csv beklenen sütunları içermiyor; "
             "bileşen analizi gösterilemiyor."
         )
     else:
         chart_figure, chart_df = build_component_chart(summary_df)
         if chart_df.empty:
             st.warning(
-                "results_interleaved/summary.csv içinde geçerli bir ortalama "
+                "results_in_transit/summary.csv içinde geçerli bir ortalama "
                 "birikim satırı yok; bileşen analizi gösterilemiyor."
             )
         else:
@@ -283,7 +338,7 @@ else:
 
             if not paired_ok:
                 st.warning(
-                    "results_interleaved/paired.csv beklenen sütunları "
+                    "results_in_transit/paired.csv beklenen sütunları "
                     "içermiyor; eşleştirilmiş karşılaştırmalar gösterilemiyor."
                 )
             else:
@@ -300,6 +355,113 @@ else:
                 st.markdown(
                     "\n".join(build_conclusion_lines(chart_df, paired_df))
                 )
+
+# --- DUYARLILIK ANALİZİ (TEK PARAMETRE DEĞİŞİMİ) ---
+st.markdown("---")
+st.markdown("### Duyarlılık Analizi (tek parametre değişimi, 20 tohum)")
+
+
+def sensitivity_cell(row):
+    """Format one paired comparison as '+x.x [a, b]' with one decimal."""
+    if row is None:
+        return "—"
+    mean = row["mean_relative_reduction_pct"]
+    low = row["ci95_low"]
+    high = row["ci95_high"]
+    if pd.isna(mean) or pd.isna(low) or pd.isna(high):
+        return "—"
+    return f"%{float(mean):+.1f} [{float(low):.1f}, {float(high):.1f}]"
+
+
+def sensitivity_table(paired_df):
+    """Rows = scenario (Turkish labels), columns = the four configured pairs."""
+    present = list(paired_df["scenario"].dropna().unique())
+    ordered = [
+        scenario for scenario in SENSITIVITY_SCENARIO_ORDER if scenario in present
+    ]
+    unknown = [scenario for scenario in present if scenario not in ordered]
+    rows = []
+    scenario_labels = []
+    for scenario in ordered + unknown:
+        scenario_rows = paired_df[paired_df["scenario"] == scenario]
+        display = {}
+        for reference, candidate, column_label in SENSITIVITY_PAIRS:
+            display[column_label] = sensitivity_cell(
+                paired_row(scenario_rows, reference, candidate)
+            )
+        rows.append(display)
+        scenario_labels.append(SENSITIVITY_SCENARIO_LABELS.get(scenario, scenario))
+    table = pd.DataFrame(rows, columns=[label for _, _, label in SENSITIVITY_PAIRS])
+    table.insert(0, "Senaryo", scenario_labels)
+    return table
+
+
+def pair_ci_above_zero(paired_df, reference, candidate):
+    """Count scenarios where this pair's CI lies entirely above zero."""
+    selected = paired_df[
+        (paired_df["reference"] == reference) & (paired_df["config"] == candidate)
+    ]
+    if selected.empty:
+        return 0, 0
+    return int((selected["ci95_low"] > 0).sum()), len(selected)
+
+
+sensitivity_paired_path = os.path.join(SENSITIVITY_DIR, "paired.csv")
+REQUIRED_SENSITIVITY = {
+    "scenario",
+    "reference",
+    "config",
+    "mean_relative_reduction_pct",
+    "ci95_low",
+    "ci95_high",
+    "wins",
+    "n",
+}
+
+if not os.path.isfile(sensitivity_paired_path):
+    st.info(
+        "Duyarlılık analizi sonuçları bulunamadı. Bu bölümü görmek için "
+        "proje kökünde şu komutu çalıştırın: "
+        "`python sensitivity.py --seeds 20 --out results_sensitivity`"
+    )
+else:
+    try:
+        sensitivity_df = pd.read_csv(sensitivity_paired_path)
+    except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
+        st.warning(f"Duyarlılık analizi dosyası okunamadı: {error}")
+        sensitivity_df = pd.DataFrame()
+
+    if sensitivity_df.empty or not REQUIRED_SENSITIVITY.issubset(
+        sensitivity_df.columns
+    ):
+        st.warning(
+            "results_sensitivity/paired.csv beklenen sütunları içermiyor; "
+            "duyarlılık analizi gösterilemiyor."
+        )
+    else:
+        st.markdown(
+            "**Senaryo bazında eşleştirilmiş etkiler** (hücre biçimi: "
+            "ortalama % değişim [%95 GA alt, üst]; pozitif değer aday "
+            "yapılandırmanın referanstan daha az birikim ürettiğini gösterir)"
+        )
+        st.dataframe(
+            sensitivity_table(sensitivity_df),
+            width="stretch",
+            hide_index=True,
+        )
+
+        capacity_above, capacity_total = pair_ci_above_zero(
+            sensitivity_df, "BASELINE", "CAPACITY_ONLY"
+        )
+        learning_above, learning_total = pair_ci_above_zero(
+            sensitivity_df, "ROUTING_CAPACITY", "FULL"
+        )
+        st.markdown(
+            f"- Esnek kapasite etkisinin GA'sı {capacity_total} senaryonun "
+            f"{capacity_above} tanesinde tamamen 0'ın üzerinde; öğrenme "
+            f"katkısının GA'sı {learning_total} senaryonun {learning_above} "
+            f"tanesinde tamamen 0'ın üzerinde."
+        )
 
 st.markdown("---")
 
@@ -507,7 +669,7 @@ with col1:
     st.progress(min(max(k_stres, 0.0), 1.0), text=f"Sistem Stresi: %{k_stres*100:.1f}")
 
 with col2:
-    st.success("Antikırılgan Ağ (J-Skoru + Hafıza + Evrim)")
+    st.success("Antikırılgan Ağ (Tam: yönlendirme + öğrenme + kapasite)")
     a_kuyruk = gunluk_log["a_kuyruk"]
     a_stres = gunluk_log["a_stres"]
     st.metric(
